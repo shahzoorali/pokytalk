@@ -5,7 +5,16 @@ import { StatsManager } from './statsManager';
 import { GameManager } from './gameManager';
 import { ModerationManager } from './moderationManager';
 import { CallbackManager } from './callbackManager';
+import { createHmac } from 'crypto';
 import { User, UserFilters, WebRTCMessage, ChatMessage, HangmanSetWordData, HangmanGuessData, ReportUserData, CallbackRequestData } from './types';
+
+const DEBUG = process.env.DEBUG === 'true';
+const MAX_CHAT_LENGTH = 2000;
+// How long a matched pair has to get audio flowing before the server gives up.
+// Long enough for the client to run ~3 coordinated restart attempts.
+const WEBRTC_CONNECT_TIMEOUT_MS = 45000;
+// Lifetime of ephemeral TURN credentials handed out by ice:config.
+const TURN_CREDENTIAL_TTL_SEC = 6 * 60 * 60;
 
 export class SocketManager {
   // Track pending WebRTC connection timeouts: sessionId -> timeout handle
@@ -203,6 +212,8 @@ export class SocketManager {
           return;
         }
 
+        if (!this.allowEvent(socket, 'call:request', 20, 60000)) return;
+
         // Add user to waiting queue with filters
         this.userManager.addToQueue(userId, filters);
         this.userManager.updateUser(userId, { isInCall: false, partnerId: undefined });
@@ -282,67 +293,43 @@ export class SocketManager {
         console.log(`✅ Call ended successfully: ${userId}`);
       });
 
-      // Handle WebRTC signaling
-      socket.on('webrtc:offer', (offer: WebRTCMessage & { to: string; from: string; sdp?: any }) => {
+      // Handle WebRTC signaling.
+      // Signals are only relayed to the sender's partner in their *current*
+      // active session, and `from`/`sessionId` are stamped server-side. Without
+      // this, any client could inject SDP into someone else's call, and late
+      // ICE candidates from a previous call leaked into the next one.
+      const relaySignal = (event: string) => (msg: { to?: string; [key: string]: unknown }) => {
         const userId = socket.data.userId;
-        console.log(`📡 WebRTC offer from ${userId} to ${offer.to}:`, {
-          type: offer.type,
-          from: offer.from,
-          to: offer.to,
-          sdpLength: offer.sdp?.length || 0,
-          sdpType: offer.sdp?.type,
-          sdpPreview: offer.sdp?.sdp?.substring(0, 100) + '...',
-          fullSdp: offer.sdp
-        });
+        if (!userId || !msg || typeof msg !== 'object') return;
 
-        const partner = this.userManager.getUser(offer.to);
-        if (partner) {
-          console.log(`📤 Forwarding offer to partner ${partner.id} (${partner.socketId})`);
-          this.io.to(partner.socketId).emit('webrtc:offer', offer);
-        } else {
-          console.error(`❌ Partner not found for offer: ${offer.to}`);
-        }
-      });
+        const session = this.callManager.getSessionByUser(userId);
+        if (!session) return;
+        const partnerId = this.callManager.getPartnerId(session.id, userId);
+        if (!partnerId || (msg.to && msg.to !== partnerId)) return;
 
-      socket.on('webrtc:answer', (answer: WebRTCMessage & { to: string; from: string; sdp?: any }) => {
-        const userId = socket.data.userId;
-        console.log(`📡 WebRTC answer from ${userId} to ${answer.to}:`, {
-          type: answer.type,
-          from: answer.from,
-          to: answer.to,
-          sdpLength: answer.sdp?.length || 0,
-          sdpType: answer.sdp?.type,
-          sdpPreview: answer.sdp?.sdp?.substring(0, 100) + '...',
-          fullSdp: answer.sdp
-        });
+        const partner = this.userManager.getUser(partnerId);
+        if (!partner) return;
 
-        const partner = this.userManager.getUser(answer.to);
-        if (partner) {
-          console.log(`📤 Forwarding answer to partner ${partner.id} (${partner.socketId})`);
-          this.io.to(partner.socketId).emit('webrtc:answer', answer);
-        } else {
-          console.error(`❌ Partner not found for answer: ${answer.to}`);
-        }
-      });
+        if (DEBUG) console.log(`📡 ${event} ${userId} → ${partnerId} (session ${session.id})`);
+        this.io.to(partner.socketId).emit(event, { ...msg, from: userId, to: partnerId, sessionId: session.id });
+      };
 
-      socket.on('webrtc:ice-candidate', (candidate: WebRTCMessage & { to: string; from: string; candidate?: any }) => {
-        const userId = socket.data.userId;
-        console.log(`📡 WebRTC ICE candidate from ${userId} to ${candidate.to}:`, {
-          type: candidate.type,
-          from: candidate.from,
-          to: candidate.to,
-          candidateType: candidate.candidate?.type || 'unknown',
-          candidateData: candidate.candidate,
-          candidatePreview: candidate.candidate?.candidate?.substring(0, 100) + '...'
-        });
+      socket.on('webrtc:offer', relaySignal('webrtc:offer'));
+      socket.on('webrtc:answer', relaySignal('webrtc:answer'));
+      socket.on('webrtc:ice-candidate', relaySignal('webrtc:ice-candidate'));
+      // Either side asks both peers to tear down and rebuild the connection
+      // (ICE failed / timed out). Relayed like any other signal so it stays
+      // ordered with respect to the offer that follows it.
+      socket.on('webrtc:restart', relaySignal('webrtc:restart'));
 
-        const partner = this.userManager.getUser(candidate.to);
-        if (partner) {
-          console.log(`📤 Forwarding ICE candidate to partner ${partner.id} (${partner.socketId})`);
-          this.io.to(partner.socketId).emit('webrtc:ice-candidate', candidate);
-        } else {
-          console.error(`❌ Partner not found for ICE candidate: ${candidate.to}`);
-        }
+      // ICE server config for this client. With TURN_SECRET set (coturn
+      // `use-auth-secret` / `static-auth-secret`), hands out short-lived
+      // per-user credentials instead of the static ones baked into the
+      // frontend bundle. Returns null when unconfigured so the client keeps
+      // its env fallback.
+      socket.on('ice:config', (ack?: (cfg: { iceServers: unknown[]; ttl: number } | null) => void) => {
+        if (typeof ack !== 'function') return;
+        ack(this.buildIceConfig(socket.data.userId || socket.id));
       });
 
       // Handle WebRTC connection confirmation from client
@@ -364,73 +351,57 @@ export class SocketManager {
       // Handle chat messages
       socket.on('chat:message', (data: { sessionId: string; content: string }) => {
         const userId = socket.data.userId;
-        console.log(`💬 Chat message from ${userId} in session ${data.sessionId}:`, {
-          contentLength: data.content.length,
-          content: data.content.substring(0, 50) + (data.content.length > 50 ? '...' : '')
-        });
+        if (!userId) return;
+        if (!data || typeof data.content !== 'string' || typeof data.sessionId !== 'string') return;
 
-        if (!userId) {
-          console.error(`❌ No userId found for chat message from socket ${socket.id}`);
+        const content = data.content.trim().slice(0, MAX_CHAT_LENGTH);
+        if (!content) return;
+
+        // The sender must be a participant of that (active) session.
+        const partnerId = this.callManager.getPartnerId(data.sessionId, userId);
+        const session = this.callManager.getSession(data.sessionId);
+        if (!partnerId || !session || !session.isActive) {
+          socket.emit('chat:error', 'You are not in this conversation');
           return;
         }
 
+        if (!this.allowEvent(socket, 'chat', 10, 10000)) {
+          socket.emit('chat:error', 'You are sending messages too fast');
+          return;
+        }
+
+        const partner = this.userManager.getUser(partnerId);
+
         // Check for suspicious behavior
-        const detection = this.moderationManager.detectSuspiciousBehavior(data.content);
-
-        if (detection.isSuspicious) {
-          console.log(`⚠️ Suspicious message detected from ${userId}:`, detection.reasons);
-
-          // Notify partner about suspicious behavior
-          const partnerId = this.callManager.getPartnerId(data.sessionId, userId);
-          if (partnerId) {
-            const partner = this.userManager.getUser(partnerId);
-            if (partner) {
-              this.io.to(partner.socketId).emit('moderation:suspicious', {
-                message: 'Suspicious behavior detected in the conversation',
-                reasons: detection.reasons
-              });
-            }
-          }
+        const detection = this.moderationManager.detectSuspiciousBehavior(content);
+        if (detection.isSuspicious && partner) {
+          this.io.to(partner.socketId).emit('moderation:suspicious', {
+            message: 'Suspicious behavior detected in the conversation',
+            reasons: detection.reasons
+          });
         }
 
         // Check if user is blocked by partner
-        const partnerId = this.callManager.getPartnerId(data.sessionId, userId);
-        if (partnerId) {
-          const partner = this.userManager.getUser(partnerId);
-          if (partner && this.moderationManager.isBlocked(partner.id, userId)) {
-            console.log(`🚫 Message blocked: ${userId} is blocked by ${partner.id}`);
-            socket.emit('chat:error', 'You have been blocked by this user');
-            return;
-          }
+        if (partner && this.moderationManager.isBlocked(partner.id, userId)) {
+          socket.emit('chat:error', 'You have been blocked by this user');
+          return;
         }
 
-        const message = this.callManager.addMessage(data.sessionId, userId, data.content);
-        if (message) {
-          if (partnerId) {
-            const partner = this.userManager.getUser(partnerId);
-            if (partner) {
-              console.log(`📤 Forwarding chat message to partner ${partner.id}`);
-              this.io.to(partner.socketId).emit('chat:message', message);
-            } else {
-              console.error(`❌ Partner not found for chat: ${partnerId}`);
-            }
-          } else {
-            console.error(`❌ Partner ID not found for session: ${data.sessionId}`);
-          }
-          socket.emit('chat:message', message);
-        } else {
-          console.error(`❌ Failed to add message to session: ${data.sessionId}`);
-        }
+        const message = this.callManager.addMessage(data.sessionId, userId, content);
+        if (!message) return;
+        if (partner) this.io.to(partner.socketId).emit('chat:message', message);
+        socket.emit('chat:message', message);
       });
 
-      // Handle chat history request
+      // Handle chat history request — participants only.
       socket.on('chat:history', (sessionId: string) => {
         const userId = socket.data.userId;
-        console.log(`📚 Chat history request from ${userId} for session ${sessionId}`);
-
-        const messages = this.callManager.getSessionMessages(sessionId);
-        console.log(`📤 Sending ${messages.length} messages to ${userId}`);
-        socket.emit('chat:history', messages);
+        if (!userId || typeof sessionId !== 'string') return;
+        if (!this.callManager.getPartnerId(sessionId, userId)) {
+          socket.emit('chat:history', []);
+          return;
+        }
+        socket.emit('chat:history', this.callManager.getSessionMessages(sessionId));
       });
 
       // ==================== MODERATION EVENTS ====================
@@ -675,6 +646,7 @@ export class SocketManager {
             // Record match in stats
             this.logFunnel('match', { sessionId: session.id, userId, partnerId: toUserId, via: 'callback' });
             this.statsManager.incrementTotalSessions();
+            this.startWebRTCTimeout(session.id);
           }
 
           // Cancel the existing reverse request
@@ -731,6 +703,7 @@ export class SocketManager {
             // Record match in stats
             this.logFunnel('match', { sessionId: session.id, userId, partnerId: toUserId, via: 'callback' });
             this.statsManager.incrementTotalSessions();
+            this.startWebRTCTimeout(session.id);
           }
 
           // Clean up mutual requests
@@ -896,6 +869,7 @@ export class SocketManager {
           // Record match in stats
           this.logFunnel('match', { sessionId: session.id, userId: request.fromUserId, partnerId: userId, via: 'callback' });
           this.statsManager.incrementTotalSessions();
+          this.startWebRTCTimeout(session.id);
         }
       });
 
@@ -978,18 +952,6 @@ export class SocketManager {
         socket.emit('callback:cancel:success', { requestId });
       });
 
-
-      // Handle audio level updates
-      socket.on('audio:level', (level: number) => {
-        const userId = socket.data.userId;
-        if (userId) {
-          this.userManager.updateUser(userId, { audioLevel: level });
-          // Log only occasionally to avoid spam
-          if (Math.random() < 0.01) { // 1% chance to log
-            console.log(`🎵 Audio level update from ${userId}: ${level.toFixed(2)}`);
-          }
-        }
-      });
 
       // Handle mute toggle
       socket.on('audio:mute', (isMuted: boolean) => {
@@ -1412,6 +1374,46 @@ export class SocketManager {
     });
   }
 
+  /**
+   * Fixed-window per-socket rate limit. Returns false once `limit` events of
+   * `key` have been seen within `windowMs`.
+   */
+  private allowEvent(socket: Socket, key: string, limit: number, windowMs: number): boolean {
+    const now = Date.now();
+    const buckets: Record<string, { start: number; count: number }> = socket.data.rate || (socket.data.rate = {});
+    const b = buckets[key];
+    if (!b || now - b.start > windowMs) {
+      buckets[key] = { start: now, count: 1 };
+      return true;
+    }
+    b.count++;
+    return b.count <= limit;
+  }
+
+  /**
+   * ICE servers with ephemeral TURN credentials (TURN REST API scheme used by
+   * coturn's use-auth-secret): username = "<expiry>:<id>",
+   * credential = base64(HMAC-SHA1(secret, username)).
+   * Needs TURN_SECRET and TURN_URLS (comma-separated); otherwise null.
+   */
+  private buildIceConfig(id: string): { iceServers: unknown[]; ttl: number } | null {
+    const secret = process.env.TURN_SECRET;
+    const urls = (process.env.TURN_URLS || '').split(',').map(u => u.trim()).filter(Boolean);
+    if (!secret || urls.length === 0) return null;
+
+    const expiry = Math.floor(Date.now() / 1000) + TURN_CREDENTIAL_TTL_SEC;
+    const username = `${expiry}:${id}`;
+    const credential = createHmac('sha1', secret).update(username).digest('base64');
+
+    return {
+      iceServers: [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls, username, credential },
+      ],
+      ttl: TURN_CREDENTIAL_TTL_SEC,
+    };
+  }
+
   private isValidUuid(s: unknown): s is string {
     return typeof s === 'string' &&
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
@@ -1553,7 +1555,7 @@ export class SocketManager {
   }
 
   /**
-   * Start a WebRTC connection timeout. If neither user confirms P2P within 30s, force-end the call.
+   * Start a WebRTC connection timeout. If neither user confirms P2P in time, force-end the call.
    */
   private startWebRTCTimeout(sessionId: string): void {
     this.clearWebRTCTimeout(sessionId);
@@ -1587,7 +1589,7 @@ export class SocketManager {
       }
 
       this.updateStats();
-    }, 30000); // 30 second timeout
+    }, WEBRTC_CONNECT_TIMEOUT_MS);
 
     this.webrtcTimeouts.set(sessionId, timeout);
   }

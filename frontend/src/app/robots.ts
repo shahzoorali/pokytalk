@@ -16,14 +16,27 @@ export default function robots(): MetadataRoute.Robots {
       },
       {
         // AI crawlers are welcomed explicitly.
+        // Both the training crawlers and the live-answer / search fetchers
+        // (OAI-SearchBot, Claude-SearchBot, Perplexity-User, ...) — the latter
+        // decide whether Pokytalk can be cited in AI search answers.
         userAgent: [
           'GPTBot',
+          'OAI-SearchBot',
           'ChatGPT-User',
-          'CCBot',
+          'ClaudeBot',
+          'Claude-SearchBot',
+          'Claude-User',
           'anthropic-ai',
           'Claude-Web',
           'PerplexityBot',
+          'Perplexity-User',
+          'Google-Extended',
+          'Applebot',
           'Applebot-Extended',
+          'Bingbot',
+          'DuckAssistBot',
+          'meta-externalagent',
+          'CCBot',
         ],
         allow: '/',
       },

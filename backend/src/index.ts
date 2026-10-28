@@ -97,7 +97,7 @@ const getCorsOrigin = () => {
       isCustomDomain(origin) || 
       isLocalhost(origin);
     
-    console.log(`🔍 CORS check for origin: ${origin} - ${allowed ? 'ALLOWED' : 'BLOCKED'}`);
+    if (DEBUG || !allowed) console.log(`🔍 CORS check for origin: ${origin} - ${allowed ? 'ALLOWED' : 'BLOCKED'}`);
     callback(null, allowed);
   };
 };
@@ -114,8 +114,12 @@ const io = new Server(server, {
   },
   transports: ['polling', 'websocket'],  // Polling first for better compatibility
   allowEIO3: true,
-  pingTimeout: 60000,  // 60 seconds
-  pingInterval: 25000,  // 25 seconds - keeps connection alive through load balancers
+  // Dead clients (closed lid, lost network) must drop out of the matching
+  // queue quickly, or live users get matched to a ghost and sit through the
+  // whole WebRTC connect timeout. Mid-call drops are still covered by the
+  // reconnect grace period in SocketManager.
+  pingTimeout: 20000,
+  pingInterval: 15000,
   upgradeTimeout: 30000,  // 30 seconds for upgrade
   maxHttpBufferSize: 1e6,  // 1MB
 });
@@ -161,8 +165,6 @@ app.get('/', (req, res) => {
 // Health check endpoint
 app.get('/health', (req, res) => {
   const stats = statsManager.getStats();
-  console.log('🏥 Health check request from:', req.ip || req.connection.remoteAddress);
-  console.log('📊 Current stats:', stats);
   
   res.json({ 
     status: 'ok', 
@@ -220,7 +222,8 @@ process.on('uncaughtException', (error) => {
   process.exit(1);
 });
 
+// All call state lives in this one process, so exiting here would drop every live call. A stray rejection (e.g.
+// a failed geo-IP lookup) is logged, not fatal.
 process.on('unhandledRejection', (reason, promise) => {
   console.error('❌ Unhandled Rejection at:', promise, 'reason:', reason);
-  process.exit(1);
 });

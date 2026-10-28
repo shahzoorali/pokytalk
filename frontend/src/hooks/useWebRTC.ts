@@ -2,6 +2,51 @@ import { useEffect, useRef, useState, useCallback } from 'react'
 import Peer from 'simple-peer'
 import { WebRTCMessage } from '@/types'
 
+// ICE servers fetched from the backend (ephemeral TURN credentials). When the
+// backend has none configured, createPeer falls back to the NEXT_PUBLIC_TURN_*
+// build-time values.
+let serverIceServers: RTCIceServer[] | null = null
+export function setServerIceServers(servers: RTCIceServer[] | null) {
+  serverIceServers = servers && servers.length > 0 ? servers : null
+}
+
+function getIceServers(): RTCIceServer[] {
+  if (serverIceServers) return serverIceServers
+
+  // STUN alone gets ~70-80% of peers connected; the rest (symmetric NAT,
+  // mobile carriers, restrictive firewalls) REQUIRE a working TURN relay.
+  const iceServers: RTCIceServer[] = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+  ]
+
+  const turnUrls = (process.env.NEXT_PUBLIC_TURN_URLS || '')
+    .split(',')
+    .map(u => u.trim())
+    .filter(Boolean)
+  const turnUsername = process.env.NEXT_PUBLIC_TURN_USERNAME
+  const turnCredential = process.env.NEXT_PUBLIC_TURN_CREDENTIAL
+
+  if (turnUrls.length > 0 && turnUsername && turnCredential) {
+    iceServers.push({ urls: turnUrls, username: turnUsername, credential: turnCredential })
+  } else {
+    console.warn('⚠️ No TURN server configured — calls behind symmetric NAT / mobile networks will fail.')
+  }
+  return iceServers
+}
+
+// How long ICE may sit in 'disconnected' before we call it failed. Brief
+// blips (Wi-Fi ↔ cellular handoff, a dropped packet burst) usually recover on
+// their own within a few seconds; tearing the call down immediately turned
+// every hiccup into a full reconnect.
+const ICE_DISCONNECT_GRACE_MS = 5000
+
+// Audio meters only need to look smooth, not be frame-accurate. Updating React
+// state at requestAnimationFrame rate re-rendered the whole call screen
+// ~120 times a second (local + remote) — real CPU/battery cost on phones.
+const LEVEL_UPDATE_INTERVAL_MS = 80
+const LEVEL_CHANGE_EPSILON = 0.02
+
 export function useWebRTC() {
   const [peer, setPeer] = useState<Peer.Instance | null>(null)
   const [isConnected, setIsConnected] = useState(false)
@@ -10,7 +55,7 @@ export function useWebRTC() {
   const [isMuted, setIsMuted] = useState(false)
   const [localAudioLevel, setLocalAudioLevel] = useState(0)
   const [remoteAudioLevel, setRemoteAudioLevel] = useState(0)
-  const [connectionState, setConnectionState] = useState<'disconnected' | 'connecting' | 'connected' | 'failed'>('disconnected')
+  const [connectionState, setConnectionStateValue] = useState<'disconnected' | 'connecting' | 'connected' | 'failed'>('disconnected')
 
   const audioContextRef = useRef<AudioContext | null>(null)
   const analyserRef = useRef<AnalyserNode | null>(null)
@@ -18,131 +63,124 @@ export function useWebRTC() {
   const remoteAnalyserRef = useRef<AnalyserNode | null>(null)
   const remoteDataArrayRef = useRef<Uint8Array | null>(null)
   const animationFrameRef = useRef<number | null>(null)
-  const isCleaningUpRef = useRef(false)
+  const lastLevelUpdateRef = useRef(0)
+  const lastLocalLevelRef = useRef(0)
+  const lastRemoteLevelRef = useRef(0)
   const connectionTimeoutRef = useRef<NodeJS.Timeout | null>(null)
-  const retryCountRef = useRef(0)
-  const maxRetries = 3
+  const disconnectGraceRef = useRef<NodeJS.Timeout | null>(null)
   const connectionStateRef = useRef<'disconnected' | 'connecting' | 'connected' | 'failed'>('disconnected')
-  // Queue ICE candidates that arrive before the peer is created
-  const pendingCandidatesRef = useRef<any[]>([])
+  // Signals that arrive while there is no live peer (before creation, or
+  // between a restart's teardown and rebuild). Flushed into the next peer.
+  const pendingSignalsRef = useRef<WebRTCMessage[]>([])
 
-  // Keep latest state in refs for proper unmount cleanup without re-running effect
-  const peerStateRef = useRef<Peer.Instance | null>(null)
+  // The live peer. Signal handling reads this ref rather than `peer` state:
+  // state only updates after a re-render, so signals arriving in between were
+  // routed to a stale (null) peer and queued after the flush had already run —
+  // i.e. silently lost.
+  const peerRef = useRef<Peer.Instance | null>(null)
   const localStreamStateRef = useRef<MediaStream | null>(null)
   const remoteStreamStateRef = useRef<MediaStream | null>(null)
 
-  // Sync refs with state
-  useEffect(() => { peerStateRef.current = peer }, [peer])
   useEffect(() => { localStreamStateRef.current = localStream }, [localStream])
   useEffect(() => { remoteStreamStateRef.current = remoteStream }, [remoteStream])
+
+  const setConnectionState = useCallback((state: 'disconnected' | 'connecting' | 'connected' | 'failed') => {
+    connectionStateRef.current = state
+    setConnectionStateValue(state)
+  }, [])
+
+  const clearTimers = useCallback(() => {
+    if (connectionTimeoutRef.current) {
+      clearTimeout(connectionTimeoutRef.current)
+      connectionTimeoutRef.current = null
+    }
+    if (disconnectGraceRef.current) {
+      clearTimeout(disconnectGraceRef.current)
+      disconnectGraceRef.current = null
+    }
+  }, [])
 
   // Cleanup on unmount ONLY
   useEffect(() => {
     return () => {
-      console.log('useWebRTC hook unmounting, cleaning up...')
-      // Clean up connection timeout
-      if (connectionTimeoutRef.current) {
-        clearTimeout(connectionTimeoutRef.current)
-        connectionTimeoutRef.current = null
+      clearTimers()
+      try { peerRef.current?.destroy() } catch { /* ignore */ }
+      localStreamStateRef.current?.getTracks().forEach(track => track.stop())
+      remoteStreamStateRef.current?.getTracks().forEach(track => track.stop())
+      if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
+        audioContextRef.current.close().catch(() => {})
       }
+      if (animationFrameRef.current) cancelAnimationFrame(animationFrameRef.current)
+    }
+  }, [clearTimers])
 
-      // Clean up peer connection
-      const peerInstance = peerStateRef.current
-      if (peerInstance) {
-        try {
-          console.log('🧹 Destroying peer connection')
-          peerInstance.destroy()
-        } catch (error) {
-          console.error('❌ Error destroying peer:', error)
+  const updateAudioLevel = useCallback(() => {
+    const now = performance.now()
+    if (now - lastLevelUpdateRef.current >= LEVEL_UPDATE_INTERVAL_MS) {
+      lastLevelUpdateRef.current = now
+
+      if (analyserRef.current && dataArrayRef.current) {
+        // @ts-ignore
+        analyserRef.current.getByteFrequencyData(dataArrayRef.current)
+        let sum = 0
+        for (let i = 0; i < dataArrayRef.current.length; i++) sum += dataArrayRef.current[i]
+        const level = Math.min(sum / dataArrayRef.current.length / 128, 1)
+        if (Math.abs(level - lastLocalLevelRef.current) > LEVEL_CHANGE_EPSILON) {
+          lastLocalLevelRef.current = level
+          setLocalAudioLevel(level)
         }
       }
 
-      // Clean up local stream
-      const ls = localStreamStateRef.current
-      if (ls) {
-        try {
-          console.log('🧹 Stopping local stream tracks')
-          ls.getTracks().forEach(track => {
-            track.stop()
-          })
-        } catch (error) {
-          console.error('❌ Error stopping tracks:', error)
+      if (remoteAnalyserRef.current) {
+        const bins = remoteAnalyserRef.current.frequencyBinCount
+        if (!remoteDataArrayRef.current || remoteDataArrayRef.current.length !== bins) {
+          remoteDataArrayRef.current = new Uint8Array(bins)
         }
-      }
-
-      // Clean up remote stream
-      const rs = remoteStreamStateRef.current
-      if (rs) {
-        try {
-          console.log('🧹 Stopping remote stream tracks')
-          rs.getTracks().forEach(track => {
-            track.stop()
-          })
-        } catch (error) {
-          console.error('❌ Error stopping remote tracks:', error)
+        // @ts-ignore
+        remoteAnalyserRef.current.getByteFrequencyData(remoteDataArrayRef.current)
+        let sum = 0
+        for (let i = 0; i < remoteDataArrayRef.current.length; i++) sum += remoteDataArrayRef.current[i]
+        const level = Math.min(sum / remoteDataArrayRef.current.length / 128, 1)
+        if (Math.abs(level - lastRemoteLevelRef.current) > LEVEL_CHANGE_EPSILON) {
+          lastRemoteLevelRef.current = level
+          setRemoteAudioLevel(level)
         }
-      }
-
-      // Clean up audio context
-      if (audioContextRef.current) {
-        try {
-          console.log('🧹 Closing audio context')
-          if (audioContextRef.current.state !== 'closed') {
-            audioContextRef.current.close()
-          }
-        } catch (error) {
-          console.error('❌ Error closing audio context:', error)
-        }
-      }
-
-      // Clean up animation frame
-      if (animationFrameRef.current) {
-        console.log('🧹 Cancelling animation frame')
-        cancelAnimationFrame(animationFrameRef.current)
       }
     }
+
+    animationFrameRef.current = requestAnimationFrame(updateAudioLevel)
   }, [])
 
   const initializeAudio = useCallback(async () => {
     try {
       console.log('🎤 Initializing audio...')
 
-      // Clean up any existing stream first
-      if (localStream) {
-        console.log('🧹 Cleaning up existing local stream')
-        localStream.getTracks().forEach(track => track.stop())
-      }
+      const previous = localStreamStateRef.current
+      if (previous) previous.getTracks().forEach(track => track.stop())
 
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: true,
+          // Voice only: mono halves the encode work and Opus spends the whole
+          // bitrate on one channel.
+          channelCount: 1,
         },
         video: false
       })
 
-      console.log('✅ Audio stream obtained:', stream.getTracks().map(t => t.kind))
       setLocalStream(stream)
+      localStreamStateRef.current = stream
 
-      // Set up audio analysis
-      if (audioContextRef.current) {
-        console.log('🧹 Cleaning up existing audio context')
-        try {
-          if (audioContextRef.current.state !== 'closed') {
-            audioContextRef.current.close()
-          }
-        } catch (error) {
-          console.error('❌ Error closing audio context:', error)
-        }
+      if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
+        audioContextRef.current.close().catch(() => {})
       }
       audioContextRef.current = new AudioContext()
 
       // Resume audio context if suspended (for mobile)
       if (audioContextRef.current.state === 'suspended') {
-        audioContextRef.current.resume().then(() => {
-          console.log('✅ Audio context resumed')
-        }).catch((err) => {
+        audioContextRef.current.resume().catch((err) => {
           console.error('❌ Error resuming audio context:', err)
         })
       }
@@ -151,11 +189,9 @@ export function useWebRTC() {
       analyserRef.current = audioContextRef.current.createAnalyser()
       analyserRef.current.fftSize = 256
       source.connect(analyserRef.current)
+      dataArrayRef.current = new Uint8Array(analyserRef.current.frequencyBinCount) as Uint8Array
 
-      const bufferLength = analyserRef.current.frequencyBinCount
-      dataArrayRef.current = new Uint8Array(bufferLength) as Uint8Array
-
-      // Start monitoring audio levels
+      if (animationFrameRef.current) cancelAnimationFrame(animationFrameRef.current)
       updateAudioLevel()
 
       console.log('✅ Audio initialization completed')
@@ -164,199 +200,89 @@ export function useWebRTC() {
       console.error('❌ Error accessing microphone:', error)
       throw error
     }
-  }, [localStream])
+  }, [updateAudioLevel])
 
-  const updateAudioLevel = useCallback(() => {
-
-    // Local level
-    if (analyserRef.current && dataArrayRef.current) {
-      // @ts-ignore
-      analyserRef.current.getByteFrequencyData(dataArrayRef.current)
-      let sum = 0
-      for (let i = 0; i < dataArrayRef.current.length; i++) {
-        sum += dataArrayRef.current[i]
-      }
-      const average = sum / dataArrayRef.current.length
-      const normalizedLevel = Math.min(average / 128, 1)
-      setLocalAudioLevel(normalizedLevel)
-      if (Math.random() < 0.01) {
-        console.log('🎵 Local level:', normalizedLevel.toFixed(3))
-      }
+  const applySignal = (target: Peer.Instance, message: WebRTCMessage) => {
+    switch (message.type) {
+      case 'offer':
+      case 'answer':
+        target.signal(message.sdp)
+        break
+      case 'ice-candidate':
+        // simple-peer expects { type: 'candidate', candidate: {...} }
+        if (message.candidate) target.signal({ type: 'candidate' as const, candidate: message.candidate })
+        break
     }
+  }
 
-    // Remote level
-    if (remoteAnalyserRef.current) {
-      const bins = remoteAnalyserRef.current.frequencyBinCount
-      if (!remoteDataArrayRef.current || remoteDataArrayRef.current.length !== bins) {
-        remoteDataArrayRef.current = new Uint8Array(bins)
-      }
-      // @ts-ignore
-      remoteAnalyserRef.current.getByteFrequencyData(remoteDataArrayRef.current)
-      let sumR = 0
-      for (let i = 0; i < remoteDataArrayRef.current.length; i++) {
-        sumR += remoteDataArrayRef.current[i]
-      }
-      const avgR = sumR / remoteDataArrayRef.current.length
-      const normR = Math.min(avgR / 128, 1)
-      setRemoteAudioLevel(normR)
-      if (Math.random() < 0.01) {
-        console.log('🎵 Remote level:', normR.toFixed(3))
-      }
-    }
-
-    animationFrameRef.current = requestAnimationFrame(updateAudioLevel)
-  }, [])
-
-  const createPeer = useCallback((initiator: boolean, stream: MediaStream, onSignal?: (data: any) => void, initialRemoteSignal?: any, onWebRTCConnected?: () => void) => {
-
+  /**
+   * Create the peer for one connection attempt.
+   * `connectTimeoutMs`: how long this attempt may take before it is declared
+   * failed. The caller staggers it (initiator shorter) so that, when both
+   * sides time out, the initiator usually drives the restart.
+   */
+  const createPeer = useCallback((initiator: boolean, stream: MediaStream, onSignal?: (data: any) => void, connectTimeoutMs = 12000, onWebRTCConnected?: () => void) => {
     console.log(`🔗 Creating WebRTC peer (initiator: ${initiator})`)
-    console.log('🎤 Stream info:', {
-      id: stream.id,
-      tracks: stream.getTracks().map(t => ({ kind: t.kind, enabled: t.enabled, muted: t.muted })),
-      active: stream.active
-    })
 
-    // Clean up existing peer first
-    if (peer) {
-      console.log('🧹 Cleaning up existing peer')
-      try {
-        peer.destroy()
-      } catch (error) {
-        console.error('Error destroying existing peer:', error)
-      }
+    const existing = peerRef.current
+    if (existing && !existing.destroyed) {
+      try { existing.destroy() } catch { /* ignore */ }
     }
-
-    // ICE servers configuration.
-    // STUN alone gets ~70-80% of peers connected; the rest (symmetric NAT,
-    // mobile carriers, restrictive firewalls) REQUIRE a working TURN relay.
-    // TURN is configured via env so a live provider can be plugged in without
-    // a code change. Set NEXT_PUBLIC_TURN_URLS (comma-separated) plus
-    // NEXT_PUBLIC_TURN_USERNAME / NEXT_PUBLIC_TURN_CREDENTIAL.
-    // e.g. Cloudflare TURN, metered.ca (paid), Twilio NTS, or self-hosted coturn.
-    const iceServers: RTCIceServer[] = [
-      // Google STUN servers (the only reliably-alive public STUN)
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-    ]
-
-    const turnUrls = (process.env.NEXT_PUBLIC_TURN_URLS || '')
-      .split(',')
-      .map(u => u.trim())
-      .filter(Boolean)
-    const turnUsername = process.env.NEXT_PUBLIC_TURN_USERNAME
-    const turnCredential = process.env.NEXT_PUBLIC_TURN_CREDENTIAL
-
-    if (turnUrls.length > 0 && turnUsername && turnCredential) {
-      iceServers.push({
-        urls: turnUrls,
-        username: turnUsername,
-        credential: turnCredential,
-      })
-      console.log(`🔀 TURN configured (${turnUrls.length} url(s))`)
-    } else {
-      console.warn('⚠️ No TURN server configured — calls behind symmetric NAT / mobile networks will fail. Set NEXT_PUBLIC_TURN_URLS.')
-    }
+    clearTimers()
 
     const newPeer = new Peer({
       initiator,
       stream,
-      trickle: true, // Enable trickle ICE for faster connection establishment
+      trickle: true,
       config: {
-        iceServers,
-        iceCandidatePoolSize: 10,
+        iceServers: getIceServers(),
+        // Pre-gather one candidate set. Larger pools allocate a TURN relay per
+        // pooled set per TURN URL, which exhausted the coturn allocation quota.
+        iceCandidatePoolSize: 1,
         iceTransportPolicy: 'all',
         bundlePolicy: 'max-bundle',
         rtcpMuxPolicy: 'require'
       },
-      // Additional options for better connectivity
       objectMode: false
     })
+    peerRef.current = newPeer
 
-    console.log('✅ Peer created successfully')
+    // Events from a peer that has since been replaced must not touch state.
+    const isCurrent = () => peerRef.current === newPeer
+
     setConnectionState('connecting')
-    connectionStateRef.current = 'connecting'
 
-    // Set connection timeout — uses ref so callback reads current value
-    if (connectionTimeoutRef.current) {
-      clearTimeout(connectionTimeoutRef.current)
-    }
     connectionTimeoutRef.current = setTimeout(() => {
-      if (connectionStateRef.current === 'connecting') {
-        console.log('⏰ Connection timeout, retrying...')
+      if (isCurrent() && connectionStateRef.current === 'connecting') {
+        console.log('⏰ WebRTC connect attempt timed out')
         setConnectionState('failed')
-        connectionStateRef.current = 'failed'
-        if (retryCountRef.current < maxRetries) {
-          retryCountRef.current++
-          console.log(`🔄 Retry attempt ${retryCountRef.current}/${maxRetries}`)
-          if (newPeer) {
-            try {
-              newPeer.destroy()
-            } catch (error) {
-              console.error('Error destroying peer on timeout:', error)
-            }
-          }
-        } else {
-          console.error('❌ Max retries reached, connection failed')
-        }
       }
-    }, 20000) // 20 second timeout (TURN over TCP on slow networks can exceed 15s)
+    }, connectTimeoutMs)
 
-    // Attach signal listener immediately to avoid missing the initial offer
     newPeer.on('signal', (data: any) => {
-      console.log('📡 Peer signal generated:', {
-        type: data.type || 'ice-candidate',
-        hasCandidate: !!data.candidate,
-        candidateType: (data as any).candidate?.type,
-        candidateCandidate: (data as any).candidate?.candidate?.substring(0, 50) + '...'
-      })
+      if (!isCurrent()) return
       try {
-        if (onSignal) {
-          onSignal(data)
-        }
+        onSignal?.(data)
       } catch (err) {
         console.error('❌ Error in onSignal callback:', err)
       }
     })
 
-    // If we received a remote offer/answer before creating the peer, apply it now
-    if (initialRemoteSignal) {
-      try {
-        console.log('📨 Applying initial remote signal to new peer:', initialRemoteSignal.type || 'candidate')
-        newPeer.signal(initialRemoteSignal)
-      } catch (e) {
-        console.error('❌ Failed to apply initial remote signal:', e)
-      }
-    }
-
     newPeer.on('connect', () => {
+      if (!isCurrent()) return
       console.log('🎉 WebRTC peer connected!')
+      clearTimers()
       setIsConnected(true)
       setConnectionState('connected')
-      connectionStateRef.current = 'connected'
-      retryCountRef.current = 0 // Reset retry count on successful connection
-      if (connectionTimeoutRef.current) {
-        clearTimeout(connectionTimeoutRef.current)
-        connectionTimeoutRef.current = null
-      }
-      // Notify server that P2P connection succeeded
-      if (onWebRTCConnected) {
-        onWebRTCConnected()
-      }
-      console.log('✅ WebRTC connected successfully')
+      onWebRTCConnected?.()
     })
 
-    newPeer.on('stream', (stream) => {
-      setRemoteStream(stream)
-      console.log('📺 Remote stream received:', {
-        id: stream.id,
-        tracks: stream.getTracks().map(t => ({ kind: t.kind, enabled: t.enabled, muted: t.muted })),
-        active: stream.active
-      })
-
-      // Set up remote analyser
+    newPeer.on('stream', (remote) => {
+      if (!isCurrent()) return
+      setRemoteStream(remote)
       try {
         if (audioContextRef.current) {
-          const remoteSource = audioContextRef.current.createMediaStreamSource(stream)
+          const remoteSource = audioContextRef.current.createMediaStreamSource(remote)
           remoteAnalyserRef.current = audioContextRef.current.createAnalyser()
           remoteAnalyserRef.current.fftSize = 256
           remoteSource.connect(remoteAnalyserRef.current)
@@ -367,274 +293,146 @@ export function useWebRTC() {
     })
 
     newPeer.on('close', () => {
+      if (!isCurrent()) return
+      clearTimers()
       setIsConnected(false)
-      setRemoteStream(null)
-      setConnectionState('disconnected')
-      connectionStateRef.current = 'disconnected'
-      if (connectionTimeoutRef.current) {
-        clearTimeout(connectionTimeoutRef.current)
-        connectionTimeoutRef.current = null
-      }
-      console.log('🔌 WebRTC connection closed')
+      // simple-peer emits 'close' right after 'error'; keep 'failed' so the
+      // caller's restart logic still sees the failure.
+      if (connectionStateRef.current !== 'failed') setConnectionState('disconnected')
     })
 
     newPeer.on('error', (error) => {
+      if (!isCurrent()) return
       console.error('❌ WebRTC error:', error)
+      clearTimers()
       setConnectionState('failed')
-      connectionStateRef.current = 'failed'
-      if (connectionTimeoutRef.current) {
-        clearTimeout(connectionTimeoutRef.current)
-        connectionTimeoutRef.current = null
-      }
-
-      // Auto-retry on certain errors
-      if (retryCountRef.current < maxRetries &&
-        (error.message.includes('ICE') || error.message.includes('connection'))) {
-        retryCountRef.current++
-        console.log(`🔄 Auto-retry on error (${retryCountRef.current}/${maxRetries})`)
-        setTimeout(() => {
-          // The component will handle recreating the peer
-          console.log('🔄 Triggering peer recreation after error')
-        }, 2000)
-      }
     })
 
-    // Monitor ICE connection state
-    newPeer.on('iceStateChange', (state) => {
+    newPeer.on('iceStateChange', (state: string) => {
+      if (!isCurrent()) return
       console.log('🧊 ICE connection state:', state)
-      if (state === 'failed' || state === 'disconnected') {
+      if (state === 'failed') {
+        clearTimers()
         setConnectionState('failed')
+      } else if (state === 'disconnected') {
+        if (!disconnectGraceRef.current) {
+          disconnectGraceRef.current = setTimeout(() => {
+            disconnectGraceRef.current = null
+            if (isCurrent() && connectionStateRef.current !== 'failed') {
+              console.log('🧊 ICE stayed disconnected — treating as failed')
+              setConnectionState('failed')
+            }
+          }, ICE_DISCONNECT_GRACE_MS)
+        }
       } else if (state === 'connected' || state === 'completed') {
-        setConnectionState('connected')
+        if (disconnectGraceRef.current) {
+          clearTimeout(disconnectGraceRef.current)
+          disconnectGraceRef.current = null
+        }
+        if (connectionStateRef.current !== 'connected' && newPeer.connected) {
+          setConnectionState('connected')
+        }
       }
     })
 
     setPeer(newPeer)
 
-    // Flush any ICE candidates that arrived before the peer was created
-    if (pendingCandidatesRef.current.length > 0) {
-      console.log(`📨 Flushing ${pendingCandidatesRef.current.length} queued ICE candidates`)
-      for (const queuedMsg of pendingCandidatesRef.current) {
-        try {
-          if (queuedMsg.type === 'ice-candidate' && queuedMsg.candidate) {
-            newPeer.signal({ type: 'candidate' as const, candidate: queuedMsg.candidate })
-          } else if (queuedMsg.sdp) {
-            newPeer.signal(queuedMsg.sdp)
-          }
-        } catch (err) {
-          console.error('❌ Error flushing queued candidate:', err)
-        }
+    // Flush signals that arrived before this peer existed.
+    const queued = pendingSignalsRef.current
+    pendingSignalsRef.current = []
+    if (queued.length > 0) console.log(`📨 Flushing ${queued.length} queued signal(s)`)
+    for (const msg of queued) {
+      try {
+        applySignal(newPeer, msg)
+      } catch (err) {
+        console.error('❌ Error flushing queued signal:', err)
       }
-      pendingCandidatesRef.current = []
     }
 
     return newPeer
-  }, [peer])
+  }, [clearTimers, setConnectionState])
 
   const handleWebRTCMessage = useCallback((message: WebRTCMessage) => {
-    console.log('🔍 handleWebRTCMessage called with:', {
-      hasPeer: !!peer,
-      peerDestroyed: peer?.destroyed,
-      messageType: message.type,
-      messageData: message
-    })
-
-    if (!peer) {
-      // Queue the message for later if it's an ICE candidate or signaling data
-      console.log('⏳ Queuing WebRTC message — peer not yet created:', message.type)
-      pendingCandidatesRef.current.push(message)
+    const current = peerRef.current
+    if (!current || current.destroyed) {
+      pendingSignalsRef.current.push(message)
       return
     }
-
-    // Check if peer is destroyed or in an invalid state
-    if (peer.destroyed) {
-      console.log('⚠️ Skipping WebRTC message - peer is destroyed')
-      return
-    }
-
     try {
-      console.log('📨 Handling WebRTC message:', message.type)
-      switch (message.type) {
-        case 'offer':
-          console.log('📤 Signaling offer:', message.sdp)
-          peer.signal(message.sdp)
-          break
-        case 'answer':
-          console.log('📤 Signaling answer:', message.sdp)
-          peer.signal(message.sdp)
-          break
-        case 'ice-candidate':
-          // For ICE candidates, simple-peer expects { type: 'candidate', candidate: {...} } format
-          const candidateData = message.candidate
-          if (candidateData) {
-            // Wrap in the format simple-peer expects
-            const signalData = { type: 'candidate' as const, candidate: candidateData }
-            console.log('🧊 Signaling ICE candidate')
-            peer.signal(signalData)
-          }
-          break
-      }
+      applySignal(current, message)
     } catch (error) {
-      console.error('❌ Error handling WebRTC message:', error)
-      console.error('Message details:', message)
-      console.error('Peer state:', {
-        destroyed: peer.destroyed,
-        connected: peer.connected
-      })
+      console.error('❌ Error handling WebRTC message:', error, message.type)
     }
-  }, [peer])
+  }, [])
 
   const toggleMute = useCallback(() => {
-    try {
-      const audioTrack = localStream?.getAudioTracks()[0]
-      if (!audioTrack) return
+    const audioTrack = localStreamStateRef.current?.getAudioTracks()[0]
+    if (!audioTrack) return
+    // track.enabled is the most compatible mute: the sender keeps sending
+    // silence, so nothing has to be renegotiated.
+    const nextEnabled = isMuted
+    audioTrack.enabled = nextEnabled
+    setIsMuted(!nextEnabled)
+  }, [isMuted])
 
-      // Toggle track enabled; this is the most compatible way to mute/unmute
-      const nextEnabled = isMuted // if muted, we want to enable; if unmuted, we want to disable
-      audioTrack.enabled = nextEnabled
-
-      // Ensure sender is still attached to the same track (helps some browsers on unmute)
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const pc: any = (peer as any)?._pc
-      const sender = pc?.getSenders?.().find((s: RTCRtpSender) => s.track && s.track.kind === 'audio') as RTCRtpSender | undefined
-      if (sender && sender.replaceTrack && audioTrack) {
-        sender.replaceTrack(audioTrack)
-      }
-
-      setIsMuted(!nextEnabled)
-      console.log(nextEnabled ? '🔊 Unmuted (track.enabled=true)' : '🔇 Muted (track.enabled=false)')
-    } catch (error) {
-      console.error('❌ Error toggling mute:', error)
-    }
-  }, [peer, localStream, isMuted])
-
-  // Tear down ONLY the peer connection, preserving the local mic stream and
-  // audio context so the call can be retried without re-prompting for the mic.
-  const resetPeer = useCallback(() => {
-    console.log('🔄 Resetting peer (keeping local stream)...')
-
-    if (connectionTimeoutRef.current) {
-      clearTimeout(connectionTimeoutRef.current)
-      connectionTimeoutRef.current = null
-    }
-
-    if (peer && !peer.destroyed) {
-      try {
-        peer.destroy()
-      } catch (error) {
-        console.error('❌ Error destroying peer during reset:', error)
-      }
-    }
-    setPeer(null)
-
-    // Drop the remote stream/analyser; the local stream is intentionally kept.
-    if (remoteStream) {
-      try {
-        remoteStream.getTracks().forEach(track => track.stop())
-      } catch (error) {
-        console.error('❌ Error stopping remote tracks during reset:', error)
-      }
-      setRemoteStream(null)
-    }
+  const dropRemote = useCallback(() => {
+    const rs = remoteStreamStateRef.current
+    if (rs) rs.getTracks().forEach(track => track.stop())
+    setRemoteStream(null)
+    remoteStreamStateRef.current = null
     remoteAnalyserRef.current = null
     remoteDataArrayRef.current = null
-
-    pendingCandidatesRef.current = []
-    setIsConnected(false)
+    lastRemoteLevelRef.current = 0
     setRemoteAudioLevel(0)
+  }, [])
+
+  // Tear down ONLY the peer connection, preserving the local mic stream and
+  // audio context so the call can be retried (or the next call started)
+  // without re-prompting for the mic.
+  const resetPeer = useCallback(() => {
+    clearTimers()
+    const current = peerRef.current
+    peerRef.current = null
+    if (current && !current.destroyed) {
+      try { current.destroy() } catch { /* ignore */ }
+    }
+    setPeer(null)
+    dropRemote()
+    setIsConnected(false)
     setConnectionState('disconnected')
-    connectionStateRef.current = 'disconnected'
-  }, [peer, remoteStream])
+  }, [clearTimers, dropRemote, setConnectionState])
+
+  // Discard signals queued for a connection attempt that no longer exists.
+  const clearPendingSignals = useCallback(() => {
+    pendingSignalsRef.current = []
+  }, [])
 
   const cleanup = useCallback(() => {
     console.log('🧹 Starting WebRTC cleanup...')
-    isCleaningUpRef.current = true
+    resetPeer()
+    pendingSignalsRef.current = []
 
-    // Clean up connection timeout
-    if (connectionTimeoutRef.current) {
-      clearTimeout(connectionTimeoutRef.current)
-      connectionTimeoutRef.current = null
+    const ls = localStreamStateRef.current
+    if (ls) ls.getTracks().forEach(track => track.stop())
+    localStreamStateRef.current = null
+    setLocalStream(null)
+
+    if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
+      audioContextRef.current.close().catch(() => {})
     }
-
-    // Clean up peer connection
-    if (peer && !peer.destroyed) {
-      try {
-        console.log('🧹 Destroying peer connection')
-        peer.destroy()
-      } catch (error) {
-        console.error('❌ Error destroying peer:', error)
-      }
-    }
-    setPeer(null)
-
-    // Clean up local stream
-    if (localStream) {
-      try {
-        console.log('🧹 Stopping local stream tracks')
-        localStream.getTracks().forEach(track => {
-          track.stop()
-        })
-      } catch (error) {
-        console.error('❌ Error stopping tracks:', error)
-      }
-      setLocalStream(null)
-    }
-
-    // Clean up remote stream
-    if (remoteStream) {
-      try {
-        console.log('🧹 Stopping remote stream tracks')
-        remoteStream.getTracks().forEach(track => {
-          track.stop()
-        })
-      } catch (error) {
-        console.error('❌ Error stopping remote tracks:', error)
-      }
-      setRemoteStream(null)
-    }
-
-    // Clean up audio context
-    if (audioContextRef.current) {
-      try {
-        console.log('🧹 Closing audio context')
-        if (audioContextRef.current.state !== 'closed') {
-          audioContextRef.current.close()
-        }
-      } catch (error) {
-        console.error('❌ Error closing audio context:', error)
-      }
-      audioContextRef.current = null
-    }
-
-    // Reset analysers
+    audioContextRef.current = null
     analyserRef.current = null
     dataArrayRef.current = null
-    remoteAnalyserRef.current = null
-    remoteDataArrayRef.current = null
 
-    // Clean up animation frame
     if (animationFrameRef.current) {
-      console.log('🧹 Cancelling animation frame')
       cancelAnimationFrame(animationFrameRef.current)
       animationFrameRef.current = null
     }
 
-    // Reset state
-    setIsConnected(false)
     setIsMuted(false)
+    lastLocalLevelRef.current = 0
     setLocalAudioLevel(0)
-    setRemoteAudioLevel(0)
-    setConnectionState('disconnected')
-    retryCountRef.current = 0
-    connectionStateRef.current = 'disconnected'
-    // Clear any pending queued candidates
-    pendingCandidatesRef.current = []
-
-    // Reset cleanup flag
-    isCleaningUpRef.current = false
-
-    console.log('✅ WebRTC cleanup completed')
-  }, [peer, localStream, remoteStream])
+  }, [resetPeer])
 
   return {
     peer,
@@ -651,5 +449,6 @@ export function useWebRTC() {
     toggleMute,
     cleanup,
     resetPeer,
+    clearPendingSignals,
   }
 }

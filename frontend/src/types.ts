@@ -62,7 +62,23 @@ export interface WebRTCIceCandidate {
   to: string;
 }
 
-export type WebRTCMessage = WebRTCOffer | WebRTCAnswer | WebRTCIceCandidate;
+// Both peers tear down and rebuild the connection for restart attempt N.
+export interface WebRTCRestart {
+  type: 'restart';
+  from: string;
+  to: string;
+}
+
+// Fields the server stamps / the client tags on every relayed signal.
+export interface WebRTCEnvelope {
+  // Session the signal belongs to (stamped by the server).
+  sessionId?: string;
+  // Connection attempt the signal belongs to; signals from an older attempt
+  // are stale and dropped.
+  attempt?: number;
+}
+
+export type WebRTCMessage = (WebRTCOffer | WebRTCAnswer | WebRTCIceCandidate | WebRTCRestart) & WebRTCEnvelope;
 
 // Hangman Game Types
 export type HangmanGameState = 'pending' | 'word_setting' | 'guessing' | 'finished';

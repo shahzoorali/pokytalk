@@ -2,7 +2,7 @@
 
 import { useState, useRef, useEffect } from 'react'
 import Link from 'next/link'
-import { Phone, Users, Globe, ChevronDown, ChevronUp, Mic, MicOff, MessageSquare, X, Send, Search, Gamepad2, Flag as FlagIcon, ShieldOff, History } from 'lucide-react'
+import { Phone, Users, Globe, ChevronDown, ChevronUp, Mic, MicOff, MessageSquare, X, Send, Search, Gamepad2, Flag as FlagIcon, ShieldOff, History, SkipForward } from 'lucide-react'
 import { ServerStats, UserFilters, User, ChatMessage, ReportUserData, CallHistoryEntry } from '@/types'
 import { AudioLevelBar } from './AudioLevelBar'
 import { Flag } from './Flag'
@@ -49,6 +49,9 @@ interface ConnectionScreenProps {
   messages?: ChatMessage[]
   showChat?: boolean
   onEndCall?: () => void
+  // Hang up and immediately search for the next stranger.
+  onNextCall?: () => void
+  isPartnerReconnecting?: boolean
   onToggleMute?: () => void
   onToggleChat?: () => void
   onSendMessage?: (content: string) => void
@@ -106,6 +109,8 @@ export function ConnectionScreen({
   messages = [],
   showChat = false,
   onEndCall,
+  onNextCall,
+  isPartnerReconnecting = false,
   onToggleMute,
   onToggleChat,
   onSendMessage,
@@ -534,6 +539,17 @@ export function ConnectionScreen({
                     <span className="text-gray-400 font-mono text-sm">{formatTime(callDuration)}</span>
                     {partner.country && <Flag countryCode={partner.country} size={16} />}
                   </div>
+                  <p className="mt-2 h-4 text-xs" role="status" aria-live="polite">
+                    {isPartnerReconnecting ? (
+                      <span className="text-yellow-400">Their connection dropped — waiting for them…</span>
+                    ) : connectionState === 'connected' ? (
+                      <span className="text-[#34C759]">Connected</span>
+                    ) : connectionState === 'failed' ? (
+                      <span className="text-yellow-400">Connection lost — reconnecting…</span>
+                    ) : (
+                      <span className="text-gray-400">Connecting audio…</span>
+                    )}
+                  </p>
                 </div>
               </div>
 
@@ -627,16 +643,32 @@ export function ConnectionScreen({
                 )}
               </div>
 
-              {/* End Call Button */}
-              <div className="flex justify-center pb-10">
-                <button
-                  onClick={() => {
-                    if (onEndCall) onEndCall()
-                  }}
-                  className="w-20 h-20 rounded-full bg-[#FF3B30] hover:bg-red-500 active:bg-red-600 flex items-center justify-center transition-all transform hover:scale-105 active:scale-95 shadow-[0_0_20px_rgba(255,59,48,0.3)]"
-                >
-                  <Phone className="w-9 h-9 text-white fill-current rotate-[135deg]" />
-                </button>
+              {/* End Call / Next */}
+              <div className="flex justify-center items-start gap-10 pb-10">
+                <div className="flex flex-col items-center">
+                  <button
+                    onClick={() => {
+                      if (onEndCall) onEndCall()
+                    }}
+                    aria-label="End call"
+                    className="w-20 h-20 rounded-full bg-[#FF3B30] hover:bg-red-500 active:bg-red-600 flex items-center justify-center transition-all transform hover:scale-105 active:scale-95 shadow-[0_0_20px_rgba(255,59,48,0.3)]"
+                  >
+                    <Phone className="w-9 h-9 text-white fill-current rotate-[135deg]" />
+                  </button>
+                  <span className="text-xs text-gray-400 mt-2">End</span>
+                </div>
+                {onNextCall && (
+                  <div className="flex flex-col items-center">
+                    <button
+                      onClick={onNextCall}
+                      aria-label="Next stranger"
+                      className="w-20 h-20 rounded-full bg-gray-800 hover:bg-gray-700 active:bg-gray-600 flex items-center justify-center transition-all transform hover:scale-105 active:scale-95"
+                    >
+                      <SkipForward className="w-9 h-9 text-white" />
+                    </button>
+                    <span className="text-xs text-gray-400 mt-2">Next</span>
+                  </div>
+                )}
               </div>
 
               {/* Native-like Chat Overlay */}

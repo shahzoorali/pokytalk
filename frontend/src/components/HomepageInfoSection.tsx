@@ -1,6 +1,7 @@
 'use client'
 
 import { Mic, Globe, Users, Heart } from 'lucide-react'
+import { HOMEPAGE_FAQS } from '@/lib/homepageFaqs'
 
 export function HomepageInfoSection() {
   return (
@@ -104,6 +105,19 @@ export function HomepageInfoSection() {
             Improper use of the service, including sexual statements, offensive, or violent behavior, will result in an irrevocable ban.
           </p>
         </div>
+      </div>
+
+      {/* FAQ — mirrored as FAQPage structured data in app/page.tsx */}
+      <div className="space-y-3 sm:space-y-4">
+        <h2 className="text-lg sm:text-xl font-bold text-white">Frequently Asked Questions</h2>
+        <dl className="space-y-4">
+          {HOMEPAGE_FAQS.map((faq) => (
+            <div key={faq.question}>
+              <dt className="text-sm sm:text-base font-semibold text-gray-100">{faq.question}</dt>
+              <dd className="mt-1 text-xs sm:text-sm leading-relaxed text-gray-400">{faq.answer}</dd>
+            </div>
+          ))}
+        </dl>
       </div>
     </div>
   )

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { io, Socket } from 'socket.io-client'
 import { User, UserFilters, WebRTCMessage, ChatMessage, ServerStats, ReportUserData } from '@/types'
+import { setServerIceServers } from './useWebRTC'
 
 // Dynamic backend URL detection - use same hostname as frontend
 const getBackendUrl = (): string => {
@@ -101,6 +102,9 @@ export function useSocket() {
   // socket will not auto-reconnect after this (see the disconnect handler
   // below), so this is a terminal state for the current tab, not a blip.
   const [isReplacedByOtherTab, setIsReplacedByOtherTab] = useState(false)
+  // Partner's socket dropped mid-call and the server is holding the call open
+  // for them (reconnect grace period).
+  const [isPartnerReconnecting, setIsPartnerReconnecting] = useState(false)
   const [user, setUser] = useState<User | null>(null)
   const [stats, setStats] = useState<ServerStats | null>(null)
   const [isWaiting, setIsWaiting] = useState(false)
@@ -177,6 +181,12 @@ export function useSocket() {
       setIsReconnecting(false)
       setIsReplacedByOtherTab(false)
       console.log('✅ Connected to server')
+
+      // Short-lived TURN credentials from the backend (null when the backend
+      // has none configured; the WebRTC hook then uses its build-time values).
+      newSocket.emit('ice:config', (cfg: { iceServers?: RTCIceServer[] } | null) => {
+        setServerIceServers(cfg?.iceServers || null)
+      })
 
       // If we already have an identity, this is a reconnect — ask the server to
       // resume our existing user (and live call) rather than minting a new one.
@@ -333,10 +343,12 @@ export function useSocket() {
     // Partner temporarily dropped (grace period) — informational.
     newSocket.on('call:partner-reconnecting', (data: { sessionId: string }) => {
       console.log('📴 Partner is reconnecting for session', data.sessionId)
+      if (data.sessionId === preservedSessionIdRef.current) setIsPartnerReconnecting(true)
     })
 
     newSocket.on('call:partner-reconnected', (data: { sessionId: string }) => {
       console.log('📶 Partner reconnected for session', data.sessionId)
+      setIsPartnerReconnecting(false)
     })
 
     // Track online/offline status for call history
@@ -368,6 +380,7 @@ export function useSocket() {
       })
       setPartner(partnerData)
       setSessionId(sessionId)
+      setIsPartnerReconnecting(false)
       // Update preserved state
       preservedPartnerRef.current = partnerData
       preservedSessionIdRef.current = sessionId
@@ -381,6 +394,7 @@ export function useSocket() {
     })
 
     newSocket.on('call:ended', (sessionId: string, reason?: string) => {
+      setIsPartnerReconnecting(false)
       setPartner(null)
       setSessionId(null)
       setMessages([])
@@ -608,11 +622,10 @@ export function useSocket() {
     }
   }
 
-  const updateAudioLevel = (level: number) => {
-    if (socket) {
-      socket.emit('audio:level', level)
-    }
-  }
+  // Session id as of the latest socket event — updated synchronously in the
+  // event handlers, so it is correct even for signals delivered in the same
+  // tick as call:matched (before React has re-rendered with the new state).
+  const getCurrentSessionId = useCallback(() => preservedSessionIdRef.current, [])
 
   const toggleMute = (isMuted: boolean) => {
     if (socket) {
@@ -695,6 +708,7 @@ export function useSocket() {
     isConnected,
     isReconnecting,
     isReplacedByOtherTab,
+    isPartnerReconnecting,
     user,
     stats,
     isWaiting,
@@ -710,7 +724,7 @@ export function useSocket() {
     sendMessage,
     requestChatHistory,
     sendWebRTCMessage,
-    updateAudioLevel,
+    getCurrentSessionId,
     toggleMute,
     reportUser,
     blockUser,

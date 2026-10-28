@@ -6,7 +6,7 @@ import { useWebRTC } from '@/hooks/useWebRTC'
 import { useGame } from '@/hooks/useGame'
 import { useCallHistory, getStoredCallCount } from '@/hooks/useCallHistory'
 import { ConnectionScreen } from './ConnectionScreen'
-import { UserFilters } from '@/types'
+import { UserFilters, WebRTCMessage } from '@/types'
 import {
   trackVisitor,
   trackCallTap,
@@ -32,6 +32,16 @@ export function VoiceChatApp() {
   const callStartTimeRef = useRef<Date | null>(null)
   const audioInitInFlightRef = useRef(false)
   const [retryNonce, setRetryNonce] = useState(0)
+  // Connection attempt for the current session. Monotonic within a session and
+  // shared with the partner via webrtc:restart, so both sides agree which
+  // attempt a signal belongs to and stale ones can be dropped.
+  const attemptRef = useRef(0)
+  // Consecutive failed attempts since audio last flowed; bounds restarts.
+  const failuresRef = useRef(0)
+  // Set when the call is ending but the user is moving straight on to another
+  // call ("Next", or auto-requeue after a failed connect): keep the mic open
+  // instead of tearing everything down.
+  const keepMicRef = useRef(false)
 
   // --- Analytics timing state ---
   // Kept in refs, not state: these feed event params only and must never
@@ -68,6 +78,7 @@ export function VoiceChatApp() {
     isConnected,
     isReconnecting,
     isReplacedByOtherTab,
+    isPartnerReconnecting,
     user,
     stats,
     isWaiting,
@@ -81,7 +92,7 @@ export function VoiceChatApp() {
     sendMessage,
     requestChatHistory,
     sendWebRTCMessage,
-    updateAudioLevel,
+    getCurrentSessionId,
     toggleMute,
     reportUser,
     blockUser,
@@ -113,6 +124,7 @@ export function VoiceChatApp() {
     toggleMute: toggleWebRTCMute,
     cleanup: cleanupWebRTC,
     resetPeer,
+    clearPendingSignals,
   } = useWebRTC()
 
   // Game state
@@ -158,24 +170,53 @@ export function VoiceChatApp() {
     }
   }, [isConnected, partner, sessionId])
 
-  // Handle WebRTC signaling - simplified with trickle ICE enabled
-  const handleWebRTCMessageCallback = useCallback((message: any) => {
+  // Tear down the current peer and build attempt `attempt`. When `notify`,
+  // tell the partner first so both sides rebuild together — previously each
+  // side retried on its own, and a fresh offer landing on the partner's old
+  // (or already-destroyed) peer was simply lost.
+  const restartConnection = useCallback((attempt: number, notify: boolean) => {
+    const sid = getCurrentSessionId()
+    if (!sid || !user?.id || !partner?.id) return
+    console.log(`🔄 Restarting WebRTC (attempt ${attempt}${notify ? ', notifying partner' : ''})`)
+    attemptRef.current = attempt
+    if (notify) {
+      sendWebRTCMessage({ type: 'restart', attempt, from: user.id, to: partner.id })
+    }
+    resetPeer()
+    clearPendingSignals()
+    peerSessionRef.current = null
+    setRetryNonce(n => n + 1)
+  }, [getCurrentSessionId, user?.id, partner?.id, sendWebRTCMessage, resetPeer, clearPendingSignals])
+
+  const handleWebRTCMessageCallback = useCallback((message: WebRTCMessage) => {
     if (isUnmountingRef.current) return
 
-    // Only log non-ICE messages to reduce spam
-    if (message.type !== 'ice-candidate') {
-      console.log('📨 Received WebRTC message:', message.type)
-    }
+    // Signals from a previous call (late ICE candidates etc.) are dropped.
+    if (message.sessionId && message.sessionId !== getCurrentSessionId()) return
 
-    // Simply forward the message to the peer handler
+    const attempt = message.attempt ?? 0
+    if (message.type === 'restart') {
+      if (attempt > attemptRef.current) restartConnection(attempt, false)
+      return
+    }
+    // Leftovers from an attempt both sides have already abandoned.
+    if (attempt < attemptRef.current) return
+    // Partner is already on a newer attempt (its restart notice was missed,
+    // e.g. across a socket reconnect): catch up before applying the signal.
+    if (attempt > attemptRef.current) restartConnection(attempt, false)
+
+    if (message.type !== 'ice-candidate') {
+      console.log('📨 Received WebRTC message:', message.type, 'attempt', attempt)
+    }
     handleWebRTCMessage(message)
-  }, [handleWebRTCMessage])
+  }, [handleWebRTCMessage, getCurrentSessionId, restartConnection])
 
   useEffect(() => {
     if (socket && !isUnmountingRef.current) {
       socket.on('webrtc:offer', handleWebRTCMessageCallback)
       socket.on('webrtc:answer', handleWebRTCMessageCallback)
       socket.on('webrtc:ice-candidate', handleWebRTCMessageCallback)
+      socket.on('webrtc:restart', handleWebRTCMessageCallback)
     }
 
     return () => {
@@ -183,6 +224,7 @@ export function VoiceChatApp() {
         socket.off('webrtc:offer', handleWebRTCMessageCallback)
         socket.off('webrtc:answer', handleWebRTCMessageCallback)
         socket.off('webrtc:ice-candidate', handleWebRTCMessageCallback)
+        socket.off('webrtc:restart', handleWebRTCMessageCallback)
       }
     }
   }, [socket, handleWebRTCMessageCallback])
@@ -200,6 +242,9 @@ export function VoiceChatApp() {
       // not on every re-render while the call is up.
       if (trackedMatchRef.current !== sessionId) {
         trackedMatchRef.current = sessionId
+        attemptRef.current = 0
+        failuresRef.current = 0
+        keepMicRef.current = false
         matchedAtRef.current = Date.now()
         webrtcConnectedRef.current = false
         trackMatchFound(searchStartedAtRef.current, partner.country)
@@ -216,8 +261,20 @@ export function VoiceChatApp() {
     // Listen for call:ended event from socket
     if (!socket) return
 
-    const handleCallEnded = (endedSessionId: string) => {
+    const handleCallEnded = (endedSessionId: string, reason?: string) => {
       if (!partner || !sessionId || sessionId !== endedSessionId) return
+
+      // Matched but audio never connected: rather than dropping the user back
+      // on the dialer in silence, keep the mic and put them straight back in
+      // the queue for someone else.
+      if (reason === 'connection_timeout' && !webrtcConnectedRef.current) {
+        keepMicRef.current = true
+        searchStartedAtRef.current = Date.now()
+        setTimeout(() => {
+          if (!isUnmountingRef.current) requestCall(filters)
+        }, 0)
+      }
+
       if (!callStartTimeRef.current) return
 
       // Calculate duration
@@ -258,7 +315,7 @@ export function VoiceChatApp() {
     return () => {
       socket.off('call:ended', handleCallEnded)
     }
-  }, [socket, partner, sessionId, callHistory])
+  }, [socket, partner, sessionId, callHistory, requestCall, filters])
 
   // Remove blocked users from call history
   useEffect(() => {
@@ -300,13 +357,14 @@ export function VoiceChatApp() {
     // Mark session BEFORE creating peer to prevent race conditions
     peerSessionRef.current = sessionId
 
+    const attempt = attemptRef.current
     const newPeer = createPeer(isInitiator, localStream, (data: any) => {
       if (isUnmountingRef.current) return
 
       // Handle SDP (offer/answer)
       if (data.type === 'offer' || data.type === 'answer') {
-        console.log(`📤 Sending ${data.type} to partner`)
-        sendWebRTCMessage({ type: data.type, sdp: data, from: uid, to: pid })
+        console.log(`📤 Sending ${data.type} to partner (attempt ${attempt})`)
+        sendWebRTCMessage({ type: data.type, sdp: data, from: uid, to: pid, attempt })
       }
       // Handle ICE candidates (with trickle ICE enabled)
       else if (data.candidate) {
@@ -315,9 +373,11 @@ export function VoiceChatApp() {
           sdpMLineIndex: data.candidate.sdpMLineIndex,
           sdpMid: data.candidate.sdpMid
         }
-        sendWebRTCMessage({ type: 'ice-candidate', candidate: candidateData, from: uid, to: pid })
+        sendWebRTCMessage({ type: 'ice-candidate', candidate: candidateData, from: uid, to: pid, attempt })
       }
-    }, undefined, () => {
+      // The initiator gives up first so that, when both sides time out, it is
+      // usually the one that drives the restart.
+    }, isInitiator ? 12000 : 16000, () => {
       // WebRTC P2P connection succeeded — notify server to cancel connection timeout
       if (socket && sessionId) {
         console.log('📡 Emitting call:webrtc-connected to server')
@@ -335,67 +395,37 @@ export function VoiceChatApp() {
   }, [user?.id, partner?.id, sessionId, localStream, retryNonce])
 
   // Handle connection state changes and retry logic
-  const retryAttemptRef = useRef(0)
-  const maxRetries = 3
+  const maxRestarts = 2
 
   useEffect(() => {
-    if (connectionState !== 'failed') {
-      // Reset retry count on successful connection or other states
-      if (connectionState === 'connected') {
-        retryAttemptRef.current = 0
-        // Analytics: P2P audio is actually flowing. Everything before this is
-        // just signalling — this is the first point a conversation can happen.
-        if (sessionId && trackedConnectRef.current !== sessionId) {
-          trackedConnectRef.current = sessionId
-          webrtcConnectedRef.current = true
-          trackCallConnected(matchedAtRef.current)
-        }
+    if (connectionState === 'connected') {
+      failuresRef.current = 0
+      // Analytics: P2P audio is actually flowing. Everything before this is
+      // just signalling — this is the first point a conversation can happen.
+      if (sessionId && trackedConnectRef.current !== sessionId) {
+        trackedConnectRef.current = sessionId
+        webrtcConnectedRef.current = true
+        trackCallConnected(matchedAtRef.current)
       }
       return
     }
+    if (connectionState !== 'failed') return
+    if (!partner || !sessionId || !localStream || isUnmountingRef.current) return
 
-    if (!partner || !sessionId || !localStream) return
-    if (retryAttemptRef.current >= maxRetries) {
-      console.log('❌ Max retry attempts reached')
+    if (failuresRef.current >= maxRestarts) {
+      console.log('❌ Max restart attempts reached')
       // Analytics: matched but never connected after every retry. Both users
       // are staring at "connecting" — the failure mode most likely to be
       // read as "this site is broken".
       if (trackedConnectRef.current !== sessionId) {
         trackedConnectRef.current = sessionId
-        trackCallConnectFailed(matchedAtRef.current, retryAttemptRef.current)
+        trackCallConnectFailed(matchedAtRef.current, failuresRef.current)
       }
       return
     }
 
-    console.log(`🔄 Connection failed, retry attempt ${retryAttemptRef.current + 1}/${maxRetries}...`)
-    retryAttemptRef.current++
-
-    const retryTimeout = setTimeout(async () => {
-      if (isUnmountingRef.current) return
-
-      console.log('🔄 Retrying WebRTC connection...')
-      // Tear down only the peer — keep the local mic stream alive so the
-      // peer-creation effect can immediately rebuild the connection.
-      resetPeer()
-      peerSessionRef.current = null // Allow recreation
-
-      // If the mic stream was lost for any reason, re-acquire it before retrying.
-      if (!localStream) {
-        try {
-          await initializeAudio()
-        } catch (err) {
-          console.error('❌ Failed to re-init audio on retry:', err)
-          return
-        }
-      }
-
-      // Bump the nonce to force the peer-creation effect to run again.
-      if (!isUnmountingRef.current) {
-        setRetryNonce(n => n + 1)
-      }
-    }, 3000)
-
-    return () => clearTimeout(retryTimeout)
+    failuresRef.current++
+    restartConnection(attemptRef.current + 1, true)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connectionState])
 
@@ -409,29 +439,17 @@ export function VoiceChatApp() {
       console.log('📞 Partner disconnected, cleaning up...')
       hadPartnerRef.current = false
       peerSessionRef.current = null
-      cleanupWebRTC()
+      if (keepMicRef.current) {
+        // Moving straight on to the next call — keep the mic open.
+        resetPeer()
+        clearPendingSignals()
+      } else {
+        cleanupWebRTC()
+      }
       // Reset loading state but keep isInitialized to maintain call screen layout
       setIsLoading(false)
     }
-  }, [partner, cleanupWebRTC])
-
-  // Update audio levels - use ref to avoid dependency on localAudioLevel
-  const localAudioLevelRef = useRef(localAudioLevel)
-  useEffect(() => {
-    localAudioLevelRef.current = localAudioLevel
-  }, [localAudioLevel])
-
-  useEffect(() => {
-    if (isUnmountingRef.current) return
-
-    const interval = setInterval(() => {
-      if (!isUnmountingRef.current) {
-        updateAudioLevel(localAudioLevelRef.current)
-      }
-    }, 100)
-
-    return () => clearInterval(interval)
-  }, [updateAudioLevel])
+  }, [partner, cleanupWebRTC, resetPeer, clearPendingSignals])
 
   const handleStartCall = useCallback(async (userFilters?: UserFilters) => {
     if (isUnmountingRef.current) return
@@ -556,6 +574,44 @@ export function VoiceChatApp() {
       }
     }, 200)
   }, [endCall, cleanupWebRTC, partner, sessionId, callHistory])
+
+  // "Next": hang up and go straight back into the queue with the same
+  // filters, keeping the mic open so there is no permission prompt or
+  // getUserMedia delay between calls.
+  const handleNextCall = useCallback(() => {
+    if (isUnmountingRef.current) return
+
+    if (partner && sessionId && callStartTimeRef.current) {
+      const duration = Math.floor((Date.now() - callStartTimeRef.current.getTime()) / 1000)
+      trackCallEnded({
+        durationSeconds: duration,
+        connected: webrtcConnectedRef.current,
+        endedBy: 'self',
+        partnerCountry: partner.country,
+      })
+      if (duration >= 1) {
+        callHistory.addCallHistory({
+          partnerId: partner.id,
+          sessionId,
+          timestamp: callStartTimeRef.current,
+          duration,
+          country: partner.country,
+        })
+      }
+      callStartTimeRef.current = null
+    }
+
+    keepMicRef.current = true
+    callInProgressRef.current = false
+    peerSessionRef.current = null
+    resetPeer()
+    clearPendingSignals()
+    endCall()
+    // Socket.io delivers in order, so the server processes call:end first.
+    searchStartedAtRef.current = Date.now()
+    trackSearchStart(onlineUsersRef.current, Boolean(filters.countries?.length || filters.minAge || filters.maxAge))
+    requestCall(filters)
+  }, [partner, sessionId, callHistory, resetPeer, clearPendingSignals, endCall, requestCall, filters])
 
   // Safety net: if we're in a session but have no mic stream (e.g. a mutual
   // callback that matched without an explicit accept gesture, or a mid-call page
@@ -742,6 +798,8 @@ export function VoiceChatApp() {
         messages={messages}
         showChat={showFilters}
         onEndCall={handleEndCall}
+        onNextCall={handleNextCall}
+        isPartnerReconnecting={isPartnerReconnecting}
         onToggleMute={handleToggleMute}
         onToggleChat={handleToggleChat}
         onSendMessage={sendMessage}
