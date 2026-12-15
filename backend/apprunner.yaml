@@ -17,3 +17,11 @@ run:
       value: "3001"
     - name: HOST
       value: "0.0.0.0"
+    - name: ADMIN_DDB_TABLE
+      value: pokytalk-admin
+    - name: AWS_REGION
+      value: ap-south-1
+  # Read at startup via the service's instance role (pokytalk-apprunner-instance).
+  secrets:
+    - name: ADMIN_TOKEN
+      value-from: "arn:aws:ssm:ap-south-1:651706741660:parameter/pokytalk/admin-token"
