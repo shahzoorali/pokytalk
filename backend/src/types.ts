@@ -143,6 +143,18 @@ export interface UserReport {
   timestamp: Date;
   reviewed: boolean;
   actionTaken?: 'warning' | 'suspension' | 'ban' | 'none';
+  reportedIp?: string;
+  reportedCountry?: string;
+}
+
+export interface Ban {
+  id: string;
+  clientId?: string;
+  ip?: string;
+  reason: string;
+  createdAt: string;
+  /** ISO time; absent means permanent. */
+  expiresAt?: string;
 }
 
 export interface BlockedUser {

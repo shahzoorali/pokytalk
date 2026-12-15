@@ -4,7 +4,7 @@ import { User, UserFilters, WebRTCMessage, ChatMessage, ServerStats, ReportUserD
 import { setServerIceServers } from './useWebRTC'
 
 // Dynamic backend URL detection - use same hostname as frontend
-const getBackendUrl = (): string => {
+export const getBackendUrl = (): string => {
   // In browser, check if we're in local development first
   if (typeof window !== 'undefined') {
     const hostname = window.location.hostname
@@ -470,6 +470,35 @@ export function useSocket() {
     newSocket.on('moderation:warning', (data: { message: string; reportCount?: number }) => {
       console.warn('⚠️ Moderation warning:', data)
       moderationCallbacksRef.current.onModerationWarning?.(data.message)
+    })
+
+    // Banned by a moderator: stop the auto-reconnect loop and tell the user why.
+    newSocket.on('moderation:banned', (data: { reason: string; expiresAt: string | null }) => {
+      newSocket.io.opts.reconnection = false
+      const until = data.expiresAt ? ` until ${new Date(data.expiresAt).toLocaleString()}` : ''
+      window.alert(`You have been banned from Pokytalk${until}.\nReason: ${data.reason}`)
+    })
+
+    // Admin announcement (e.g. upcoming maintenance), shown as a dismissable banner.
+    newSocket.on('admin:broadcast', (data: { message: string }) => {
+      if (typeof document === 'undefined' || !data?.message) return
+      document.getElementById('pokytalk-broadcast')?.remove()
+      const el = document.createElement('div')
+      el.id = 'pokytalk-broadcast'
+      el.setAttribute('role', 'status')
+      el.style.cssText =
+        'position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:9999;max-width:90vw;' +
+        'background:#111827;color:#fff;padding:10px 40px 10px 16px;border-radius:10px;' +
+        'box-shadow:0 6px 24px rgba(0,0,0,.3);font:14px/1.4 system-ui,sans-serif'
+      el.textContent = data.message
+      const close = document.createElement('button')
+      close.textContent = '×'
+      close.setAttribute('aria-label', 'Dismiss')
+      close.style.cssText =
+        'position:absolute;right:10px;top:6px;background:none;border:0;color:#fff;font-size:20px;cursor:pointer'
+      close.onclick = () => el.remove()
+      el.appendChild(close)
+      document.body.appendChild(el)
     })
 
     newSocket.on('chat:error', (message: string) => {

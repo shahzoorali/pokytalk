@@ -6,7 +6,9 @@ import { GameManager } from './gameManager';
 import { ModerationManager } from './moderationManager';
 import { CallbackManager } from './callbackManager';
 import { createHmac } from 'crypto';
-import { User, UserFilters, WebRTCMessage, ChatMessage, HangmanSetWordData, HangmanGuessData, ReportUserData, CallbackRequestData } from './types';
+import { User, UserFilters, WebRTCMessage, ChatMessage, HangmanSetWordData, HangmanGuessData, ReportUserData, CallbackRequestData, ReportReason } from './types';
+
+const REPORT_REASONS: ReportReason[] = ['harassment', 'inappropriate_content', 'spam', 'scam', 'personal_info_request', 'other'];
 
 const DEBUG = process.env.DEBUG === 'true';
 const MAX_CHAT_LENGTH = 2000;
@@ -24,6 +26,9 @@ export class SocketManager {
   // A brief network blip (mobile handoff, tab backgrounding) should not instantly kill the call.
   private disconnectTimeouts: Map<string, NodeJS.Timeout> = new Map();
   private readonly RECONNECT_GRACE_MS = 30000; // 30s window to reconnect before the call is torn down
+
+  // Last known client IP per user id, for admin bans and report context. Never sent to other users.
+  private userIps: Map<string, string> = new Map();
 
   constructor(
     private io: Server,
@@ -49,6 +54,10 @@ export class SocketManager {
         console.log(`📝 User connect request from ${socket.id}:`, data);
 
         try {
+          const clientIP = this.getClientIp(socket);
+          const clientIdForBan = this.isValidUuid(data.clientId) ? data.clientId : undefined;
+          if (this.rejectIfBanned(socket, clientIdForBan, clientIP)) return;
+
           // Identity reclaim: if the client presents a known persistent id, rebind
           // to the existing record instead of minting a new one. This keeps call
           // history "online" status accurate and restores any in-progress call.
@@ -56,6 +65,7 @@ export class SocketManager {
           if (clientId && this.userManager.getUser(clientId)) {
             console.log(`♻️ Reclaiming existing identity ${clientId} on socket ${socket.id}`);
             this.rebindSocket(socket, clientId);
+            if (clientIP) this.userIps.set(clientId, clientIP);
             const user = this.userManager.getUser(clientId)!;
             socket.emit('user:connect', user);
 
@@ -82,21 +92,6 @@ export class SocketManager {
           // Auto-detect country from IP if not provided
           let detectedCountry = data.country;
           if (!detectedCountry) {
-            // Get IP from multiple sources, handling arrays and undefined.
-            // x-forwarded-for is checked first: behind App Runner's load balancer,
-            // socket.handshake.address is the proxy's internal VPC IP, not the real client IP.
-            let clientIP: string | undefined;
-            if (socket.request.headers['x-forwarded-for']) {
-              const forwardedFor = socket.request.headers['x-forwarded-for'];
-              const forwardedForStr = Array.isArray(forwardedFor) ? forwardedFor[0] : forwardedFor;
-              // x-forwarded-for can be a comma-separated list; the first entry is the original client
-              clientIP = forwardedForStr.split(',')[0].trim();
-            } else if (socket.handshake.address) {
-              clientIP = socket.handshake.address;
-            } else if (socket.request.socket.remoteAddress) {
-              clientIP = socket.request.socket.remoteAddress;
-            }
-
             if (clientIP) {
               console.log(`🌍 Detecting country for IP: ${clientIP}`);
               detectedCountry = await this.userManager.getCountryByIP(clientIP) || undefined;
@@ -110,6 +105,7 @@ export class SocketManager {
 
           const user = this.userManager.createUser(socket.id, data.age, detectedCountry, clientId);
           socket.data.userId = user.id;
+          if (clientIP) this.userIps.set(user.id, clientIP);
 
           socket.emit('user:connect', user);
           this.updateStats();
@@ -134,6 +130,8 @@ export class SocketManager {
           socket.emit('user:reconnect:failed', { reason: 'no-user-id' });
           return;
         }
+
+        if (this.rejectIfBanned(socket, userId, this.getClientIp(socket))) return;
 
         const user = this.userManager.getUser(userId);
         if (!user) {
@@ -422,6 +420,8 @@ export class SocketManager {
           return;
         }
 
+        if (!this.allowEvent(socket, 'user:report', 10, 60000)) return;
+
         const reportedUser = this.userManager.getUser(data.reportedUserId);
         if (!reportedUser) {
           socket.emit('user:report:error', 'User not found');
@@ -432,10 +432,12 @@ export class SocketManager {
         const report = this.moderationManager.reportUser(
           userId,
           data.reportedUserId,
-          data.reason,
-          data.description,
-          data.sessionId
+          REPORT_REASONS.includes(data.reason) ? data.reason : 'other',
+          typeof data.description === 'string' ? data.description.slice(0, 500) : undefined,
+          typeof data.sessionId === 'string' ? data.sessionId : undefined,
+          { reportedIp: this.userIps.get(data.reportedUserId), reportedCountry: reportedUser.country }
         );
+        this.logFunnel('report', { reporterId: userId, reportedUserId: data.reportedUserId, reason: report.reason });
 
         // Auto-block the reported user for the reporter
         this.moderationManager.blockUser(userId, data.reportedUserId);
@@ -1378,6 +1380,90 @@ export class SocketManager {
    * Fixed-window per-socket rate limit. Returns false once `limit` events of
    * `key` have been seen within `windowMs`.
    */
+  /**
+   * The real client IP. x-forwarded-for comes first: behind App Runner's load balancer,
+   * socket.handshake.address is the proxy's internal VPC IP.
+   */
+  private getClientIp(socket: Socket): string | undefined {
+    const forwardedFor = socket.request.headers['x-forwarded-for'];
+    if (forwardedFor) {
+      const first = Array.isArray(forwardedFor) ? forwardedFor[0] : forwardedFor;
+      return first.split(',')[0].trim();
+    }
+    return socket.handshake.address || socket.request.socket.remoteAddress || undefined;
+  }
+
+  /** Tell a banned client why and drop the socket. Returns true if it was banned. */
+  private rejectIfBanned(socket: Socket, clientId: string | undefined, ip: string | undefined): boolean {
+    const ban = this.moderationManager.findBan(clientId, ip);
+    if (!ban) return false;
+    console.log(`⛔ Rejected banned client ${clientId || '-'} / ${ip || '-'} (ban ${ban.id})`);
+    socket.emit('moderation:banned', { reason: ban.reason, expiresAt: ban.expiresAt || null });
+    setTimeout(() => socket.disconnect(true), 100);
+    return true;
+  }
+
+  // ==================== ADMIN ====================
+
+  /** Live view of everyone online, for the admin dashboard. */
+  getAdminUsers() {
+    return this.userManager.getConnectedUsers().map(u => ({
+      id: u.id,
+      country: u.country || null,
+      isInCall: u.isInCall,
+      joinedAt: u.joinedAt,
+      ip: this.userIps.get(u.id) || null,
+      reports: this.moderationManager.getReportCount(u.id),
+    }));
+  }
+
+  /** Active calls with duration and connection state. */
+  getAdminCalls() {
+    return this.callManager.getActiveSessions().map(s => ({
+      id: s.id,
+      user1: { id: s.user1Id, country: this.userManager.getUser(s.user1Id)?.country || null },
+      user2: { id: s.user2Id, country: this.userManager.getUser(s.user2Id)?.country || null },
+      startTime: s.startTime,
+      durationSec: Math.round((Date.now() - new Date(s.startTime).getTime()) / 1000),
+      webrtcConnected: !!s.webrtcConnected,
+    }));
+  }
+
+  getUserIp(userId: string): string | undefined {
+    return this.userIps.get(userId);
+  }
+
+  /** Disconnect a user now (used after a ban). Their partner sees a normal partner-left end. */
+  kickUser(userId: string, reason: string, expiresAt?: string): boolean {
+    const user = this.userManager.getUser(userId);
+    if (!user) return false;
+    const socket = this.io.sockets.sockets.get(user.socketId);
+    if (socket) {
+      socket.emit('moderation:banned', { reason, expiresAt: expiresAt || null });
+      socket.data.userId = undefined;
+      setTimeout(() => socket.disconnect(true), 100);
+    }
+    this.finalizeDisconnect(userId);
+    this.updateStats();
+    return true;
+  }
+
+  /** Disconnect every online user matching a ban. */
+  enforceBan(ban: { clientId?: string; ip?: string; reason: string; expiresAt?: string }): number {
+    let kicked = 0;
+    for (const u of this.userManager.getConnectedUsers()) {
+      if ((ban.clientId && u.id === ban.clientId) || (ban.ip && this.userIps.get(u.id) === ban.ip)) {
+        if (this.kickUser(u.id, ban.reason, ban.expiresAt)) kicked++;
+      }
+    }
+    return kicked;
+  }
+
+  /** Message shown to everyone currently online. */
+  broadcast(message: string): void {
+    this.io.emit('admin:broadcast', { message });
+  }
+
   private allowEvent(socket: Socket, key: string, limit: number, windowMs: number): boolean {
     const now = Date.now();
     const buckets: Record<string, { start: number; count: number }> = socket.data.rate || (socket.data.rate = {});
@@ -1467,6 +1553,8 @@ export class SocketManager {
     if (!user) return;
 
     console.log(`👤 Finalizing disconnect for user: ${userId}`);
+    this.statsManager.forgetQueued(userId);
+    this.userIps.delete(userId);
 
     const result = this.callManager.forceEndSessionByUser(userId);
     if (result) {
@@ -1709,6 +1797,7 @@ export class SocketManager {
    */
   private logFunnel(evt: string, data: Record<string, unknown> = {}): void {
     console.log(JSON.stringify({ log: 'funnel', evt, ts: new Date().toISOString(), ...data }));
+    this.statsManager.record(evt, data);
   }
 
   /**
@@ -1730,6 +1819,7 @@ export class SocketManager {
 
     this.statsManager.updateOnlineUsers(connectedUsers.length);
     this.statsManager.updateActiveCalls(activeSessions.length);
+    this.statsManager.updateQueue(this.userManager.getQueueIds());
 
     const stats = this.statsManager.getStats();
     this.io.emit('stats:update', stats);

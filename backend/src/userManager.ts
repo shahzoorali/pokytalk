@@ -116,6 +116,14 @@ export class UserManager {
     return info.attemptCount >= this.MAX_FILTER_ATTEMPTS;
   }
 
+  /** Queue members in queue order, without the filtering and shuffle of getWaitingUsers. */
+  getQueueIds(): string[] {
+    return this.waitingQueue.filter(id => {
+      const u = this.users.get(id);
+      return !!u && !u.isInCall;
+    });
+  }
+
   getWaitingUsers(filters?: UserFilters): string[] {
     let filteredUsers = this.waitingQueue.filter(userId => {
       const user = this.users.get(userId);

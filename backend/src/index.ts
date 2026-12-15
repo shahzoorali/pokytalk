@@ -14,6 +14,8 @@ import { StatsManager } from './statsManager';
 import { GameManager } from './gameManager';
 import { ModerationManager } from './moderationManager';
 import { CallbackManager } from './callbackManager';
+import { createAdminStore } from './adminStore';
+import { createAdminRouter } from './adminRouter';
 
 dotenv.config();
 
@@ -146,9 +148,11 @@ console.log('✅ Middleware configured');
 console.log('🔧 Initializing managers...');
 const userManager = new UserManager();
 const callManager = new CallManager();
-const statsManager = new StatsManager();
+const adminStore = createAdminStore();
+console.log(`💾 Admin store: ${adminStore.describe()}`);
+const statsManager = new StatsManager(adminStore);
 const gameManager = new GameManager();
-const moderationManager = new ModerationManager();
+const moderationManager = new ModerationManager(adminStore);
 const callbackManager = new CallbackManager();
 const socketManager = new SocketManager(io, userManager, callManager, statsManager, gameManager, moderationManager, callbackManager);
 console.log('✅ Managers initialized');
@@ -175,6 +179,9 @@ app.get('/health', (req, res) => {
   });
 });
 
+// Admin API (disabled unless ADMIN_TOKEN is set)
+app.use('/admin/api', createAdminRouter({ stats: statsManager, moderation: moderationManager, sockets: socketManager }));
+
 // Error handling middleware
 app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
   console.error('❌ Express error:', err);
@@ -200,8 +207,9 @@ server.listen(PORT, HOST, () => {
 });
 
 // Graceful shutdown
-process.on('SIGTERM', () => {
+process.on('SIGTERM', async () => {
   console.log('🛑 SIGTERM received, shutting down gracefully...');
+  await Promise.all([statsManager.flush(), moderationManager.flush()]).catch(() => {});
   server.close(() => {
     console.log('✅ Server closed');
     process.exit(0);

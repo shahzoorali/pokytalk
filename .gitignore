@@ -91,3 +91,5 @@ certs/
 *.pem
 *.key
 *.crt
+# Local admin store (dev)
+backend/data/

@@ -12,7 +12,7 @@ export default function robots(): MetadataRoute.Robots {
       {
         userAgent: '*',
         allow: '/',
-        disallow: '/api/',
+        disallow: ['/api/', '/admin/'],
       },
       {
         // AI crawlers are welcomed explicitly.
@@ -39,6 +39,7 @@ export default function robots(): MetadataRoute.Robots {
           'CCBot',
         ],
         allow: '/',
+        disallow: '/admin/',
       },
       {
         // Commercial SEO scrapers.
