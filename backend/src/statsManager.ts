@@ -2,7 +2,7 @@ import { monitorEventLoopDelay } from 'perf_hooks';
 import { ServerStats } from './types';
 import { AdminStore } from './adminStore';
 
-/** One UTC day of aggregated activity, persisted as `day#YYYY-MM-DD`. */
+/** One IST (Asia/Kolkata) day of aggregated activity, persisted as `day#YYYY-MM-DD`. */
 export interface DayStats {
   date: string;
   connects: number;
@@ -21,7 +21,23 @@ export interface DayStats {
   reports: number;
   peakOnline: number;
   peakActiveCalls: number;
+  /** Per IST hour (index 0 = 00:00–00:59 IST). */
   hourlyMatches: number[];
+  hourlyConnected: number[];
+  hourlyRequests: number[];
+  hourlyPeakOnline: number[];
+}
+
+/** One finished call, for the admin call log. */
+export interface CallLogEntry {
+  sessionId: string;
+  startedAt: string;
+  endedAt: string;
+  durationSec: number;
+  connected: boolean;
+  reason: string;
+  via?: string;
+  countries: (string | null)[];
 }
 
 interface MinutePoint {
@@ -37,11 +53,24 @@ const MAX_UNIQUE_IDS = 200_000;
 // Unique users are stored as 8-hex-char id prefixes, split over several store items,
 // so each item stays well under DynamoDB's 400 KB limit.
 const USER_CHUNK = 20_000;
-const MINUTES_KEPT = 180;
+const MINUTES_KEPT = 24 * 60;
+const CALL_LOG_KEPT = 500;
+// India has no DST, so IST is a fixed UTC+5:30.
+const IST_OFFSET_MS = 330 * 60_000;
+
+function istDate(ms = Date.now()): string {
+  return new Date(ms + IST_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+function istHour(ms = Date.now()): number {
+  return new Date(ms + IST_OFFSET_MS).getUTCHours();
+}
 
 function today(): string {
-  return new Date().toISOString().slice(0, 10);
+  return istDate();
 }
+
+const zeros24 = () => new Array(24).fill(0);
 
 function emptyDay(date: string): DayStats {
   return {
@@ -61,7 +90,10 @@ function emptyDay(date: string): DayStats {
     reports: 0,
     peakOnline: 0,
     peakActiveCalls: 0,
-    hourlyMatches: new Array(24).fill(0),
+    hourlyMatches: zeros24(),
+    hourlyConnected: zeros24(),
+    hourlyRequests: zeros24(),
+    hourlyPeakOnline: zeros24(),
   };
 }
 
@@ -84,6 +116,10 @@ export class StatsManager {
   private userChunksSaved = 0;
   private unsavedDays: { day: DayStats; users: string[] }[] = [];
   private readonly startedAt = Date.now();
+  private callLog: CallLogEntry[] = [];
+  private callLogDirty = false;
+  /** How each session was matched, so the call log can show it at call end. */
+  private sessionVia = new Map<string, string>();
 
   constructor(private store?: AdminStore) {
     this.loopDelay.enable();
@@ -97,7 +133,10 @@ export class StatsManager {
 
   updateOnlineUsers(count: number): void {
     this.stats.onlineUsers = count;
+    this.rollDayIfNeeded();
     if (count > this.day.peakOnline) { this.day.peakOnline = count; this.dirty = true; }
+    const h = istHour();
+    if (count > this.day.hourlyPeakOnline[h]) { this.day.hourlyPeakOnline[h] = count; this.dirty = true; }
   }
 
   updateActiveCalls(count: number): void {
@@ -144,6 +183,7 @@ export class StatsManager {
       }
       case 'call_request':
         d.callRequests++;
+        d.hourlyRequests[istHour()]++;
         if (data.userId) {
           this.queueRequestedAt.set(data.userId, Date.now());
         }
@@ -151,7 +191,8 @@ export class StatsManager {
       case 'match': {
         const via = data.via as keyof DayStats['matches'];
         if (via in d.matches) d.matches[via]++;
-        d.hourlyMatches[new Date().getUTCHours()]++;
+        d.hourlyMatches[istHour()]++;
+        if (data.sessionId) this.sessionVia.set(String(data.sessionId), String(data.via || ''));
         this.current.matches++;
         for (const id of [data.userId, data.partnerId]) {
           const since = id && this.queueRequestedAt.get(id);
@@ -165,11 +206,26 @@ export class StatsManager {
       }
       case 'webrtc_connected':
         d.webrtcConnected++;
+        d.hourlyConnected[istHour()]++;
         this.current.connected++;
         break;
       case 'call_end': {
         const reason = String(data.reason || 'unknown');
         d.callEnds[reason] = (d.callEnds[reason] || 0) + 1;
+        const sid = String(data.sessionId || '');
+        this.callLog.push({
+          sessionId: sid,
+          startedAt: data.startedAt || new Date(Date.now() - (Number(data.durationSec) || 0) * 1000).toISOString(),
+          endedAt: new Date().toISOString(),
+          durationSec: Number(data.durationSec) || 0,
+          connected: !!data.webrtcConnected,
+          reason,
+          via: this.sessionVia.get(sid),
+          countries: Array.isArray(data.countries) ? data.countries : [],
+        });
+        this.sessionVia.delete(sid);
+        if (this.callLog.length > CALL_LOG_KEPT) this.callLog.splice(0, this.callLog.length - CALL_LOG_KEPT);
+        this.callLogDirty = true;
         if (reason === 'connection_timeout') this.current.failed++;
         if (data.webrtcConnected) {
           const s = Number(data.durationSec) || 0;
@@ -221,6 +277,11 @@ export class StatsManager {
     return [...this.minutes, { ...this.current, online: this.stats.onlineUsers, queue: this.queueSize }];
   }
 
+  /** Most recent finished calls, newest first. */
+  getCallLog(limit = CALL_LOG_KEPT): CallLogEntry[] {
+    return this.callLog.slice(-limit).reverse();
+  }
+
   getToday(): DayStats {
     this.rollDayIfNeeded();
     return JSON.parse(JSON.stringify(this.day));
@@ -231,7 +292,7 @@ export class StatsManager {
     const out: DayStats[] = [];
     const todayKey = today();
     for (let i = n - 1; i >= 0; i--) {
-      const date = new Date(Date.now() - i * 86_400_000).toISOString().slice(0, 10);
+      const date = istDate(Date.now() - i * 86_400_000);
       if (date === todayKey) { out.push(this.getToday()); continue; }
       let day = this.pastDays.get(date);
       if (!day && this.store) {
@@ -286,6 +347,15 @@ export class StatsManager {
 
   async flush(): Promise<void> {
     if (!this.store || !this.loaded) return;
+    if (this.callLogDirty) {
+      this.callLogDirty = false;
+      try {
+        await this.store.put('calllog', this.callLog);
+      } catch (err) {
+        console.error('❌ Failed to persist call log:', err);
+        this.callLogDirty = true;
+      }
+    }
     // Finished days first; kept in the list until saved, so a failed save is retried.
     while (this.unsavedDays.length) {
       const { day, users } = this.unsavedDays[0];
@@ -333,6 +403,10 @@ export class StatsManager {
 
   private async mergeSavedToday(): Promise<void> {
     if (!this.store) return;
+    const savedLog = (await this.store.get<CallLogEntry[]>('calllog')) || [];
+    if (savedLog.length) {
+      this.callLog = [...savedLog, ...this.callLog].slice(-CALL_LOG_KEPT);
+    }
     {
       const saved = await this.store.get<DayStats & { userChunks?: number }>(`day#${this.day.date}`);
       if (!saved || saved.date !== this.day.date) return;
@@ -360,6 +434,9 @@ export class StatsManager {
       for (const [k, v] of Object.entries(live.callEnds)) merged.callEnds[k] = (merged.callEnds[k] || 0) + v;
       for (const [k, v] of Object.entries(live.countries)) merged.countries[k] = (merged.countries[k] || 0) + v;
       merged.hourlyMatches = merged.hourlyMatches.map((v, i) => v + (live.hourlyMatches[i] || 0));
+      merged.hourlyConnected = merged.hourlyConnected.map((v, i) => v + (live.hourlyConnected[i] || 0));
+      merged.hourlyRequests = merged.hourlyRequests.map((v, i) => v + (live.hourlyRequests[i] || 0));
+      merged.hourlyPeakOnline = merged.hourlyPeakOnline.map((v, i) => Math.max(v, live.hourlyPeakOnline[i] || 0));
       merged.uniqueUsers = this.dayUsers.size;
       this.day = merged;
       this.dirty = true;

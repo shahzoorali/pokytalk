@@ -1803,13 +1803,16 @@ export class SocketManager {
   /**
    * Log the end of a call once, with duration and whether P2P ever connected.
    */
-  private logCallEnd(session: { id: string; startTime: Date; webrtcConnected?: boolean }, reason: string): void {
+  private logCallEnd(session: { id: string; startTime: Date; webrtcConnected?: boolean; user1Id?: string; user2Id?: string }, reason: string): void {
     const durationSec = Math.max(0, Math.round((Date.now() - new Date(session.startTime).getTime()) / 1000));
+    const countryOf = (id?: string) => (id && this.userManager.getUser(id)?.country) || null;
     this.logFunnel('call_end', {
       sessionId: session.id,
       reason,
       durationSec,
       webrtcConnected: !!session.webrtcConnected,
+      startedAt: new Date(session.startTime).toISOString(),
+      countries: [countryOf(session.user1Id), countryOf(session.user2Id)],
     });
   }
 

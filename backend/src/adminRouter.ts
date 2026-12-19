@@ -81,6 +81,7 @@ export function createAdminRouter(deps: {
       today: deps.stats.getToday(),
       history: await deps.stats.getHistory(days),
       calls: deps.sockets.getAdminCalls(),
+      callLog: deps.stats.getCallLog(200),
     });
   }));
 

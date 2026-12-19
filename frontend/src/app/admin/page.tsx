@@ -23,6 +23,9 @@ interface DayStats {
   peakOnline: number
   peakActiveCalls: number
   hourlyMatches: number[]
+  hourlyConnected?: number[]
+  hourlyRequests?: number[]
+  hourlyPeakOnline?: number[]
 }
 
 interface MinutePoint { t: number; matches: number; connected: number; failed: number; online: number; queue: number }
@@ -43,6 +46,16 @@ interface Overview {
   minutes: MinutePoint[]
   today: DayStats
   history: DayStats[]
+  callLog: {
+    sessionId: string
+    startedAt: string
+    endedAt: string
+    durationSec: number
+    connected: boolean
+    reason: string
+    via?: string
+    countries: (string | null)[]
+  }[]
   calls: {
     id: string
     user1: { id: string; country: string | null }
@@ -70,7 +83,7 @@ interface Report {
 
 interface Ban { id: string; clientId?: string; ip?: string; reason: string; createdAt: string; expiresAt?: string }
 
-type Tab = 'overview' | 'live' | 'moderation'
+type Tab = 'overview' | 'timeline' | 'live' | 'moderation'
 
 const TOKEN_KEY = 'pokytalk_admin_token'
 
@@ -86,6 +99,15 @@ const fmtSec = (s: number) => {
   return h >= 24 ? `${Math.floor(h / 24)}d ${h % 24}h` : `${h}h ${Math.floor((s % 3600) / 60)}m`
 }
 const short = (id: string) => id.slice(0, 8)
+
+// All admin times are shown in India Standard Time, whatever the viewer's own time zone.
+const IST = 'Asia/Kolkata'
+const istTime = (d: string | number | Date) =>
+  new Date(d).toLocaleTimeString('en-IN', { timeZone: IST, hour: '2-digit', minute: '2-digit', hour12: true })
+const istDateTime = (d: string | number | Date) =>
+  new Date(d).toLocaleString('en-IN', { timeZone: IST, day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: true })
+const hourLabel = (h: number) => `${((h + 11) % 12) + 1}${h < 12 ? 'am' : 'pm'}`
+const hours24 = Array.from({ length: 24 }, (_, i) => i)
 const timeAgo = (iso: string) => fmtSec((Date.now() - new Date(iso).getTime()) / 1000) + ' ago'
 
 // ---------- small UI pieces ----------
@@ -164,6 +186,7 @@ export default function AdminPage() {
   const [tokenInput, setTokenInput] = useState('')
   const [tab, setTab] = useState<Tab>('overview')
   const [range, setRange] = useState(30)
+  const [timelineDate, setTimelineDate] = useState<string | null>(null)
   const [overview, setOverview] = useState<Overview | null>(null)
   const [users, setUsers] = useState<AdminUser[]>([])
   const [reports, setReports] = useState<Report[]>([])
@@ -325,7 +348,19 @@ export default function AdminPage() {
 
   const dayLabels = hist.map(d => d.date.slice(5))
   const mins = overview?.minutes.slice(-120) || []
-  const minLabels = mins.map(m => new Date(m.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))
+  const minLabels = mins.map(m => istTime(m.t))
+  const allMins = overview?.minutes || []
+  // Last 24h, averaged into 10-minute points so the chart stays readable.
+  const tenMin = (() => {
+    const out: { t: number; online: number }[] = []
+    for (let i = 0; i < allMins.length; i += 10) {
+      const chunk = allMins.slice(i, i + 10)
+      out.push({ t: chunk[0].t, online: Math.max(...chunk.map(m => m.online)) })
+    }
+    return out
+  })()
+  const tDay = hist.find(d => d.date === timelineDate) || hist[hist.length - 1]
+  const arr = (a?: number[]) => a || new Array(24).fill(0)
 
   // ---------- layout ----------
 
@@ -334,7 +369,7 @@ export default function AdminPage() {
       <header className="sticky top-0 z-10 bg-gray-900/95 backdrop-blur border-b border-gray-800">
         <div className="max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center gap-3">
           <h1 className="font-semibold mr-4">Pokytalk admin</h1>
-          {(['overview', 'live', 'moderation'] as Tab[]).map(k => (
+          {(['overview', 'timeline', 'live', 'moderation'] as Tab[]).map(k => (
             <button
               key={k}
               onClick={() => setTab(k)}
@@ -348,7 +383,7 @@ export default function AdminPage() {
           ))}
           <div className="ml-auto flex items-center gap-3 text-xs text-gray-400">
             {error && <span className="text-red-400">{error}</span>}
-            {updatedAt && <span>Updated {updatedAt.toLocaleTimeString()} · auto every 10s</span>}
+            {updatedAt && <span>Updated {istTime(updatedAt)} IST · auto every 10s</span>}
             <button onClick={refresh} className="px-2 py-1 rounded bg-gray-800 hover:bg-gray-700">Refresh</button>
             <button
               onClick={() => {
@@ -431,8 +466,8 @@ export default function AdminPage() {
                     color="#34d399"
                   />
                 </Card>
-                <Card title="Matches by hour (UTC)">
-                  <Bars values={hourly} labels={hourly.map((_, i) => `${i}:00`)} color="#fbbf24" />
+                <Card title={`Matches by hour (IST), last ${range} days`}>
+                  <Bars values={hourly} labels={hourly.map((_, i) => hourLabel(i))} color="#fbbf24" />
                 </Card>
               </div>
 
@@ -464,10 +499,115 @@ export default function AdminPage() {
             </>
           )}
 
+          {tab === 'timeline' && tDay && (
+            <>
+              <div className="flex flex-wrap items-center gap-2 text-sm">
+                <span className="text-gray-400">Day (IST)</span>
+                <select
+                  value={tDay.date}
+                  onChange={e => setTimelineDate(e.target.value)}
+                  className="rounded bg-gray-800 border border-gray-600 px-2 py-1"
+                >
+                  {hist.slice().reverse().map(d => (
+                    <option key={d.date} value={d.date}>
+                      {new Date(d.date + 'T00:00:00Z').toLocaleDateString('en-IN', { timeZone: 'UTC', weekday: 'short', day: 'numeric', month: 'short' })}
+                      {d.date === hist[hist.length - 1].date ? ' (today)' : ''}
+                    </option>
+                  ))}
+                </select>
+                <span className="text-xs text-gray-500">Hour-by-hour data is recorded in IST from this release on; older days only have matches by hour.</span>
+              </div>
+
+              <div className="grid md:grid-cols-2 gap-4">
+                <Card title="Peak users online, by hour (IST)">
+                  <Bars values={arr(tDay.hourlyPeakOnline)} labels={hours24.map(hourLabel)} />
+                </Card>
+                <Card title="People who tried to call, by hour (IST)">
+                  <Bars values={arr(tDay.hourlyRequests)} labels={hours24.map(hourLabel)} color="#fbbf24" />
+                </Card>
+                <Card title="Calls matched, by hour (IST)">
+                  <Bars values={arr(tDay.hourlyMatches)} labels={hours24.map(hourLabel)} color="#a78bfa" />
+                </Card>
+                <Card title="Calls with audio connected, by hour (IST)">
+                  <Bars values={arr(tDay.hourlyConnected)} labels={hours24.map(hourLabel)} color="#34d399" />
+                </Card>
+              </div>
+
+              <Card title="Hour by hour (IST)">
+                <div className="max-h-[420px] overflow-auto">
+                  <table className="w-full text-sm">
+                    <thead className="text-left text-gray-400 sticky top-0 bg-gray-800">
+                      <tr>
+                        <th className="py-1">Hour</th>
+                        <th>Peak online</th>
+                        <th>Tried to call</th>
+                        <th>Matched</th>
+                        <th>Audio connected</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {hours24
+                        .filter(h => arr(tDay.hourlyPeakOnline)[h] || arr(tDay.hourlyRequests)[h] || tDay.hourlyMatches[h])
+                        .map(h => (
+                          <tr key={h} className="border-t border-gray-700 tabular-nums">
+                            <td className="py-1.5">{hourLabel(h)} – {hourLabel((h + 1) % 24)}</td>
+                            <td>{arr(tDay.hourlyPeakOnline)[h]}</td>
+                            <td>{arr(tDay.hourlyRequests)[h]}</td>
+                            <td>{tDay.hourlyMatches[h]}</td>
+                            <td>{arr(tDay.hourlyConnected)[h]}</td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </table>
+                  {!hours24.some(h => arr(tDay.hourlyPeakOnline)[h] || arr(tDay.hourlyRequests)[h] || tDay.hourlyMatches[h]) && (
+                    <p className="py-2 text-sm text-gray-500">No activity recorded for this day.</p>
+                  )}
+                </div>
+              </Card>
+
+              <Card title={`Recent calls (${overview.callLog.length}, newest first, IST)`}>
+                <div className="max-h-[560px] overflow-auto">
+                  <table className="w-full text-sm">
+                    <thead className="text-left text-gray-400 sticky top-0 bg-gray-800">
+                      <tr>
+                        <th className="py-1">Started</th>
+                        <th>Ended</th>
+                        <th>Length</th>
+                        <th>Countries</th>
+                        <th>Audio</th>
+                        <th>How it ended</th>
+                        <th>Matched via</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {overview.callLog.map(c => (
+                        <tr key={c.sessionId + c.endedAt} className="border-t border-gray-700">
+                          <td className="py-1.5 whitespace-nowrap">{istDateTime(c.startedAt)}</td>
+                          <td className="whitespace-nowrap">{istTime(c.endedAt)}</td>
+                          <td className="tabular-nums">{fmtSec(c.durationSec)}</td>
+                          <td>{c.countries.map(x => x || '?').join(' ↔ ') || '—'}</td>
+                          <td>{c.connected ? <span className="text-emerald-400">yes</span> : <span className="text-red-400">no</span>}</td>
+                          <td>{c.reason.replace(/_/g, ' ')}</td>
+                          <td>{c.via || '—'}</td>
+                        </tr>
+                      ))}
+                      {!overview.callLog.length && (
+                        <tr><td colSpan={7} className="py-2 text-gray-500">No finished calls recorded yet.</td></tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </Card>
+            </>
+          )}
+
           {tab === 'live' && (
             <>
               <div className="grid md:grid-cols-2 gap-4">
-                <Card title="Online users, last 2 hours">
+                <Card title="Online users, last 24 hours (peak per 10 min, IST)">
+                  <Bars values={tenMin.map(m => m.online)} labels={tenMin.map(m => istTime(m.t))} />
+                </Card>
+                <Card title="Online users, last 2 hours (IST)">
                   <Bars values={mins.map(m => m.online)} labels={minLabels} />
                 </Card>
                 <Card title="Matches per minute">
@@ -577,7 +717,7 @@ export default function AdminPage() {
                     <tbody>
                       {reports.map(r => (
                         <tr key={r.id} className={`border-t border-gray-700 align-top ${r.reviewed ? 'opacity-50' : ''}`}>
-                          <td className="py-1.5 whitespace-nowrap">{timeAgo(r.timestamp)}</td>
+                          <td className="py-1.5 whitespace-nowrap" title={timeAgo(r.timestamp)}>{istDateTime(r.timestamp)}</td>
                           <td className="font-mono text-xs" title={r.reportedUserId}>
                             {short(r.reportedUserId)}
                             <div className="text-gray-500">{r.reportedCountry || ''} {r.reportedIp || ''}</div>
@@ -636,8 +776,8 @@ export default function AdminPage() {
                         <td className="py-1.5 font-mono text-xs" title={b.clientId}>{b.clientId ? short(b.clientId) : '—'}</td>
                         <td className="font-mono text-xs">{b.ip || '—'}</td>
                         <td>{b.reason}</td>
-                        <td>{timeAgo(b.createdAt)}</td>
-                        <td>{b.expiresAt ? new Date(b.expiresAt).toLocaleString() : 'never'}</td>
+                        <td>{istDateTime(b.createdAt)}</td>
+                        <td>{b.expiresAt ? istDateTime(b.expiresAt) : 'never'}</td>
                         <td className="text-right">
                           <button
                             className="text-xs px-2 py-0.5 rounded bg-gray-700 hover:bg-gray-600"
